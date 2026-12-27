@@ -1,0 +1,26 @@
+[package]
+name = "schnittwerk"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "schnittwerk"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.32"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+cpal = "0.16"
+ab_glyph = "0.2"
+epaint_default_fonts = "0.32"
+
+[profile.dev]
+opt-level = 2
+debug = false
+
+[profile.dev.package."*"]
+opt-level = 2

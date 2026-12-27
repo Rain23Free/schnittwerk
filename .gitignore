@@ -1,0 +1,6 @@
+/target
+/shots
+*.pdb
+*.swproj
+*.jsonl
+*.log
