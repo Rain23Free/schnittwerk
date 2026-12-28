@@ -4,3 +4,4 @@
 *.swproj
 *.jsonl
 *.log
+!/tests/*.swproj
