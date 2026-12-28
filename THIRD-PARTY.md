@@ -1,12 +1,16 @@
 # Fremde Bausteine und Lizenzen
 
 Hier liegt nur eigener Quelltext. Die Bibliotheken lädt `cargo` beim Bauen; die genauen Fassungen stehen in
-`Cargo.lock`. Wer eine fertige EXE weitergibt, muss deren Lizenztexte beilegen.
+`Cargo.lock`. Die Lizenztexte sammelt `python tools/lizenzen.py` in `assets/Lizenzen.txt`; das Setup legt sie bei.
 
 | Baustein | Lizenz |
 |---|---|
-| egui, eframe, image, serde, serde_json, viele weitere | MIT oder Apache-2.0 |
+| egui, eframe, image, ttf-parser, serde, serde_json, viele weitere | MIT oder Apache-2.0 |
 | rfd | MIT |
+| wgpu, naga, flate2, bytemuck, pollster, vst3 | MIT oder Apache-2.0 |
+| libloading | ISC |
+| OpenFX (Schnittstelle für Effekte, nachgebildet nach den veröffentlichten Kopfdateien) | BSD-3-Clause |
+| MediaPipe Selfie Segmentation (zwei Modelldateien in `assets/ki`) | Apache-2.0 |
 | cpal, ab_glyph, winit, glutin | Apache-2.0 |
 | clipboard-win, error-code | BSL-1.0 |
 | ICU-Bausteine (icu_*) | Unicode-3.0 |

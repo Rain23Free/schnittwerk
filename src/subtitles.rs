@@ -13,7 +13,7 @@ impl App {
         let mut changed = false;
         let mut seek = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.button("＋ Am Playhead").on_hover_text("Neuen Untertitel (3 s) am Playhead anlegen").clicked() {
+            if ui.button("+ Am Playhead").on_hover_text("Neuen Untertitel (3 s) am Playhead anlegen").clicked() {
                 self.queue.push(crate::actions::Action::AddSubtitle);
             }
             if ui.button("SRT importieren …").clicked() {
@@ -47,7 +47,7 @@ impl App {
         let n = tl.subtitles.len();
         egui::ScrollArea::vertical().id_salt("subs").show(ui, |ui| {
             if n == 0 {
-                ui.label(RichText::new("Noch keine Untertitel. „＋ Am Playhead“ oder eine SRT-Datei importieren.").color(TXT_DIM).size(11.0));
+                ui.label(RichText::new("Noch keine Untertitel. „+ Am Playhead“ oder eine SRT-Datei importieren.").color(TXT_DIM).size(11.0));
             }
             for (i, s) in tl.subtitles.iter_mut().enumerate() {
                 let active = ph >= s.start && ph < s.end;
@@ -110,7 +110,7 @@ impl App {
     }
 
     pub fn import_srt(&mut self) {
-        let Some(p) = rfd::FileDialog::new().add_filter("Untertitel (SRT)", &["srt"]).pick_file() else {
+        let Some(p) = crate::dlg::file().add_filter("Untertitel (SRT)", &["srt"]).pick_file() else {
             self.notify("Import abgebrochen");
             return;
         };
@@ -144,7 +144,7 @@ impl App {
             return;
         }
         let name = format!("{}.srt", self.tl().name);
-        let Some(p) = rfd::FileDialog::new().add_filter("Untertitel (SRT)", &["srt"]).set_file_name(&name).save_file() else {
+        let Some(p) = crate::dlg::file().add_filter("Untertitel (SRT)", &["srt"]).set_file_name(&name).save_file() else {
             self.notify("Export abgebrochen");
             return;
         };

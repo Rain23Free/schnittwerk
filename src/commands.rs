@@ -19,16 +19,18 @@ impl App {
             }
             Action::SaveProject => self.save_project(),
             Action::SaveProjectAs => {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Schnittwerk-Projekt", &["swproj"]).set_file_name(format!("{}.swproj", self.project.name)).save_file() {
+                if let Some(p) = crate::dlg::file().add_filter("Schnittwerk-Projekt", &["swproj"]).set_file_name(format!("{}.swproj", self.project.name)).save_file() {
                     if let Some(stem) = p.file_stem() {
                         self.project.name = stem.to_string_lossy().to_string();
                     }
+                    self.team_leave();
+                    self.project.ext.collab = false;
                     self.project_path = Some(p);
                     self.save_project();
                 }
             }
             Action::ImportMedia => {
-                if let Some(files) = rfd::FileDialog::new()
+                if let Some(files) = crate::dlg::file()
                     .add_filter("Medien", &[crate::media::VIDEO_EXT, crate::media::AUDIO_EXT, crate::media::IMAGE_EXT].concat())
                     .add_filter("Alle Dateien", &["*"])
                     .pick_files()
@@ -39,7 +41,7 @@ impl App {
                 }
             }
             Action::ImportFolder => {
-                if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                if let Some(d) = crate::dlg::file().pick_folder() {
                     // create a bin named after the folder
                     let id = self.project.id();
                     let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or("Ordner".into());
@@ -49,7 +51,7 @@ impl App {
                 }
             }
             Action::ImportProject => {
-                if let Some(f) = rfd::FileDialog::new().add_filter("Schnittwerk-Projekt", &["swproj", "json"]).pick_file() {
+                if let Some(f) = crate::dlg::file().add_filter("Schnittwerk-Projekt", &["swproj", "json"]).pick_file() {
                     // copy into the project library, then open
                     let _ = std::fs::create_dir_all(projects_dir());
                     let dest = projects_dir().join(f.file_name().unwrap_or_default());
@@ -58,7 +60,7 @@ impl App {
                 }
             }
             Action::ExportProject => {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Schnittwerk-Projekt", &["swproj"]).set_file_name(format!("{}.swproj", self.project.name)).save_file() {
+                if let Some(p) = crate::dlg::file().add_filter("Schnittwerk-Projekt", &["swproj"]).set_file_name(format!("{}.swproj", self.project.name)).save_file() {
                     match serde_json::to_string_pretty(&self.project).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
                         Ok(_) => self.notify(format!("Projekt exportiert: {}", p.display())),
                         Err(e) => self.notify(format!("Export fehlgeschlagen: {e}")),
@@ -66,7 +68,7 @@ impl App {
                 }
             }
             Action::ExportEdl => {
-                if let Some(p) = rfd::FileDialog::new().add_filter("EDL", &["edl"]).set_file_name(format!("{}.edl", self.tl().name)).save_file() {
+                if let Some(p) = crate::dlg::file().add_filter("EDL", &["edl"]).set_file_name(format!("{}.edl", self.tl().name)).save_file() {
                     let s = edit_ops::export_edl(&self.project, self.tl());
                     match std::fs::write(&p, s) {
                         Ok(_) => self.notify(format!("EDL exportiert: {}", p.display())),
@@ -75,14 +77,14 @@ impl App {
                 }
             }
             Action::ExportFrame => {
-                if let Some(p) = rfd::FileDialog::new().add_filter("PNG", &["png"]).add_filter("JPEG", &["jpg"]).set_file_name("Standbild.png").save_file() {
+                if let Some(p) = crate::dlg::file().add_filter("PNG", &["png"]).add_filter("JPEG", &["jpg"]).set_file_name("Standbild.png").save_file() {
                     let (w, h) = (self.project.settings.width as usize, self.project.settings.height as usize);
                     self.busy = Some(("Standbild wird gerechnet …".into(), std::time::Instant::now()));
                     let proj = self.project.clone();
                     let tl = self.tl().clone();
                     let f = tl.playhead;
                     let r = crate::render::Renderer::new(&proj, w, h, Default::default());
-                    let mut src = crate::render::ExportSources { decoders: Default::default(), images: Default::default(), w, h };
+                    let mut src = crate::render::ExportSources::new(w, h);
                     let img = r.render(&tl, f, &mut src);
                     let rgba = img.to_rgba8();
                     self.busy = None;
@@ -131,7 +133,7 @@ impl App {
                 let targets: Vec<Id> = if !self.sel_media.is_empty() { self.sel_media.iter().cloned().collect() } else { offline };
                 if targets.is_empty() {
                     self.notify("Alle Medien sind verknüpft");
-                } else if let Some(dir) = rfd::FileDialog::new().set_title("Ordner mit den Mediendateien wählen").pick_folder() {
+                } else if let Some(dir) = crate::dlg::file().set_title("Ordner mit den Mediendateien wählen").pick_folder() {
                     let mut n = 0;
                     for id in targets {
                         if let Some(m) = self.project.media_mut(id) {
@@ -257,7 +259,7 @@ impl App {
                 for id in sel {
                     if let Some(c) = self.tlm().clip_mut(id) {
                         c.transform = src.transform.clone();
-                        c.grade = src.grade.clone();
+                        c.set_grade(src.grade.clone());
                         c.fx = src.fx.clone();
                         c.volume_db = src.volume_db;
                         c.pan = src.pan;
@@ -737,7 +739,7 @@ impl App {
             }
             // ---------------- Markieren
             Action::MarkIn | Action::MarkOut => {
-                if self.page == Page::Media || (self.page == Page::Edit && self.source_focus(ctx)) {
+                if self.plays_source(ctx) {
                     let pos = self.source.pos;
                     if let Some(m) = self.source.media.and_then(|id| self.project.media_mut(id)) {
                         if a == Action::MarkIn {
@@ -886,7 +888,7 @@ impl App {
             }
             // ---------------- Wiedergabe
             Action::PlayPause => {
-                let source = self.page == Page::Media || (self.page == Page::Edit && self.source_focus(ctx));
+                let source = self.plays_source(ctx);
                 self.toggle_play(source);
             }
             Action::Stop => self.stop(),
@@ -899,7 +901,7 @@ impl App {
                     Action::PrevSecond => -(fps.round() as i64),
                     _ => fps.round() as i64,
                 };
-                if self.page == Page::Media || (self.page == Page::Edit && self.source_focus(ctx)) {
+                if self.plays_source(ctx) {
                     let p = self.source.pos + d as f64 / fps;
                     self.seek_source(p);
                 } else {
@@ -967,6 +969,12 @@ impl App {
             Action::CompAddMerge => self.comp_add(CompNodeKind::Merge),
             Action::CompAddEllipse => self.comp_add(CompNodeKind::Ellipse),
             Action::CompAddRect => self.comp_add(CompNodeKind::Rectangle),
+            Action::CompAddMedia => self.comp_add(CompNodeKind::Media),
+            Action::CompAddEffect => self.comp_add(CompNodeKind::Effect),
+            Action::CompAddPlane3D => self.comp_add(CompNodeKind::Plane3D),
+            Action::CompAddNoise => self.comp_add(CompNodeKind::Noise),
+            Action::CompAddParticles => self.comp_add(CompNodeKind::Particles),
+            Action::CompAddScene3D => self.comp_add(CompNodeKind::Scene3D),
             Action::CompDeleteNode => self.comp_delete_selected(),
             Action::CompReset => {
                 if let Some(id) = self.current_clip() {
@@ -978,62 +986,118 @@ impl App {
                 }
             }
             // ---------------- Farbe
-            Action::AddSerialNode | Action::AddNodeBefore => {
-                let Some(id) = self.color_clip() else {
-                    self.notify("Kein Clip am Playhead");
+            Action::AddSerialNode | Action::AddNodeBefore | Action::AddParallelNode | Action::AddLayerNode => {
+                let ni = self.color.node;
+                let Some(g) = self.grade_mut() else {
+                    self.notify(self.grade_missing());
                     return;
                 };
-                let ni = self.color.node;
-                let mut new_index = 0;
-                if let Some(c) = self.tlm().clip_mut(id) {
-                    let n = c.grade.nodes.len();
-                    let at = if a == Action::AddSerialNode { (ni + 1).min(n) } else { ni.min(n) };
-                    c.grade.nodes.insert(at, GradeNode::new(""));
-                    for (i, nd) in c.grade.nodes.iter_mut().enumerate() {
-                        if nd.label.is_empty() || nd.label.chars().all(|ch| ch.is_ascii_digit()) {
-                            nd.label = format!("{:02}", i + 1);
-                        }
+                let n = g.nodes.len();
+                let mut at = if a == Action::AddNodeBefore { ni.min(n) } else { (ni + 1).min(n) };
+                if a == Action::AddSerialNode {
+                    // behind the parallel nodes that belong to the current one
+                    while at < n && g.nodes[at].x.mix != NodeMix::Serial {
+                        at += 1;
                     }
-                    new_index = at;
                 }
-                self.color.node = new_index;
+                let mut node = GradeNode::new("");
+                node.x.mix = match a {
+                    Action::AddParallelNode => NodeMix::Parallel,
+                    Action::AddLayerNode => NodeMix::Layer,
+                    _ => NodeMix::Serial,
+                };
+                if at == 0 {
+                    node.x.mix = NodeMix::Serial;
+                } else if a == Action::AddNodeBefore && at < n {
+                    // takes over the connection of the node it is put in front of
+                    node.x.mix = std::mem::take(&mut g.nodes[at].x.mix);
+                }
+                g.nodes.insert(at, node);
+                for (i, nd) in g.nodes.iter_mut().enumerate() {
+                    if nd.label.is_empty() || nd.label.chars().all(|ch| ch.is_ascii_digit()) {
+                        nd.label = format!("{:02}", i + 1);
+                    }
+                }
+                self.color.node = at;
                 self.label("Node hinzufügen");
             }
             Action::DeleteGradeNode => {
-                let Some(id) = self.color_clip() else { return };
                 let ni = self.color.node;
-                if let Some(c) = self.tlm().clip_mut(id) {
-                    if c.grade.nodes.len() > 1 && ni < c.grade.nodes.len() {
-                        c.grade.nodes.remove(ni);
-                    } else {
-                        c.grade.nodes = vec![GradeNode::new("01")];
+                let Some(g) = self.grade_mut() else {
+                    self.notify(self.grade_missing());
+                    return;
+                };
+                if g.nodes.len() > 1 && ni < g.nodes.len() {
+                    let old = g.nodes.remove(ni);
+                    // the next parallel node takes the place of a deleted serial one
+                    if old.x.mix == NodeMix::Serial {
+                        if let Some(n) = g.nodes.get_mut(ni) {
+                            n.x.mix = NodeMix::Serial;
+                        }
                     }
+                } else {
+                    g.nodes = vec![GradeNode::new("01")];
                 }
                 self.color.node = ni.saturating_sub(1);
                 self.label("Node löschen");
             }
             Action::ToggleGradeNode => {
-                let Some(id) = self.color_clip() else { return };
                 let ni = self.color.node;
-                if let Some(n) = self.tlm().clip_mut(id).and_then(|c| c.grade.nodes.get_mut(ni)) {
-                    n.enabled = !n.enabled;
+                match self.grade_mut().and_then(|g| g.nodes.get_mut(ni)) {
+                    Some(n) => n.enabled = !n.enabled,
+                    None => {
+                        self.notify(self.grade_missing());
+                        return;
+                    }
                 }
                 self.label("Node ein/aus");
             }
             Action::ResetGradeNode => {
-                let Some(id) = self.color_clip() else { return };
                 let ni = self.color.node;
-                if let Some(n) = self.tlm().clip_mut(id).and_then(|c| c.grade.nodes.get_mut(ni)) {
-                    let label = n.label.clone();
-                    *n = GradeNode::new(&label);
+                match self.grade_mut().and_then(|g| g.nodes.get_mut(ni)) {
+                    Some(n) => {
+                        let (label, mix) = (n.label.clone(), n.x.mix);
+                        *n = GradeNode::new(&label);
+                        n.x.mix = mix;
+                    }
+                    None => {
+                        self.notify(self.grade_missing());
+                        return;
+                    }
                 }
                 self.label("Node zurücksetzen");
+            }
+            Action::OpenBackup | Action::ImportExchange | Action::ExportOtio | Action::ExportXml | Action::SpeechSubtitles | Action::AddAdjustment | Action::RampSlowMiddle | Action::RampFaster | Action::RampSlower | Action::RampRemove | Action::MasterStrip => self.run_new(a),
+            Action::GradeKeyToggle => self.grade_key_toggle(),
+            Action::GradeKeyPrev => self.grade_key_jump(false),
+            Action::GradeKeyNext => self.grade_key_jump(true),
+            Action::GradeKeysClear => self.grade_keys_clear(),
+            Action::GroupNew => self.group_new(),
+            Action::GroupLeave => self.group_assign(None),
+            Action::ExportCube => self.export_cube(),
+            Action::NextGradeTarget => {
+                use crate::grade_ui::GradeTarget;
+                let i = GradeTarget::ALL.iter().position(|t| *t == self.color.target).unwrap_or(0);
+                self.page = Page::Color;
+                self.set_grade_target(GradeTarget::ALL[(i + 1) % 4]);
+            }
+            Action::ResetGrade if self.page == Page::Color && self.color.target != crate::grade_ui::GradeTarget::Clip => {
+                match self.grade_mut() {
+                    Some(g) => *g = Grade::default(),
+                    None => {
+                        self.notify(self.grade_missing());
+                        return;
+                    }
+                }
+                self.color.node = 0;
+                self.label("Grade verwerfen");
+                self.notify(format!("Farbe zurückgesetzt: {}", self.color.target.name()));
             }
             Action::ResetGrade => {
                 let ids: Vec<Id> = if self.sel.is_empty() { self.color_clip().into_iter().collect() } else { self.sel.iter().cloned().collect() };
                 for id in ids {
                     if let Some(c) = self.tlm().clip_mut(id) {
-                        c.grade = Grade::default();
+                        c.set_grade(Grade::default());
                     }
                 }
                 self.color.node = 0;
@@ -1047,7 +1111,7 @@ impl App {
                     if pos > 0 {
                         let g = list[pos - 1].1.clone();
                         if let Some(c) = self.tlm().clip_mut(id) {
-                            c.grade = g;
+                            c.set_grade(g);
                         }
                         self.label("Grade übernehmen");
                         self.notify("Grade vom vorherigen Clip übernommen");
@@ -1057,20 +1121,31 @@ impl App {
                 }
             }
             Action::CopyGrade => {
-                if let Some(id) = self.color_clip() {
-                    self.grade_clipboard = self.tl().clip(id).map(|c| c.grade.clone());
-                    self.notify("Grade kopiert");
-                }
+                self.grade_clipboard = self.grade_ref().cloned().or(self.grade_clipboard.take());
+                self.notify(if self.grade_ref().is_some() { "Grade kopiert" } else { self.grade_missing() });
             }
             Action::PasteGrade => {
                 let Some(g) = self.grade_clipboard.clone() else {
                     self.notify("Kein Grade kopiert");
                     return;
                 };
+                if self.page == Page::Color && self.color.target != crate::grade_ui::GradeTarget::Clip {
+                    match self.grade_mut() {
+                        Some(x) => *x = g,
+                        None => {
+                            self.notify(self.grade_missing());
+                            return;
+                        }
+                    }
+                    self.color.node = 0;
+                    self.label("Grade einfügen");
+                    self.notify(format!("Grade eingefügt: {}", self.color.target.name()));
+                    return;
+                }
                 let ids: Vec<Id> = if self.sel.is_empty() { self.color_clip().into_iter().collect() } else { self.sel.iter().cloned().collect() };
                 for id in ids {
                     if let Some(c) = self.tlm().clip_mut(id) {
-                        c.grade = g.clone();
+                        c.set_grade(g.clone());
                     }
                 }
                 self.label("Grade einfügen");
@@ -1106,7 +1181,7 @@ impl App {
                 }
             }
             Action::ApplyLut => {
-                if let Some(f) = rfd::FileDialog::new().add_filter("3D-LUT", &["cube"]).pick_file() {
+                if let Some(f) = crate::dlg::file().add_filter("3D-LUT", &["cube"]).pick_file() {
                     let p = f.to_string_lossy().to_string();
                     match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| crate::color::Lut3d::parse(&t)) {
                         Ok(_) => {
@@ -1119,14 +1194,22 @@ impl App {
             }
             Action::RemoveLut => self.set_lut(None),
             Action::ToggleMatte => {
-                let Some(id) = self.color_clip() else { return };
-                let ni = self.color.node;
-                if let Some(n) = self.tlm().clip_mut(id).and_then(|c| c.grade.nodes.get_mut(ni)) {
-                    n.qualifier.show_matte = !n.qualifier.show_matte;
-                    if !n.qualifier.enabled && n.qualifier.show_matte {
-                        self.notify("Matte wird gezeigt, sobald der Qualifier aktiv ist");
-                    }
+                if self.color.target != crate::grade_ui::GradeTarget::Clip {
+                    self.notify("Die Maske lässt sich nur beim Bearbeiten eines Clips zeigen (oben „Bearbeiten: Clip“)");
+                    return;
                 }
+                let ni = self.color.node;
+                let Some(n) = self.grade_mut().and_then(|g| g.nodes.get_mut(ni)) else {
+                    self.notify(self.grade_missing());
+                    return;
+                };
+                n.qualifier.show_matte = !n.qualifier.show_matte;
+                let (on, q) = (n.qualifier.show_matte, n.qualifier.enabled || n.x.ai.enabled);
+                self.notify(match (on, q) {
+                    (true, false) => "Matte wird gezeigt, sobald der Qualifier oder eine KI-Maske aktiv ist",
+                    (true, true) => "Maske in Schwarzweiß an",
+                    _ => "Maske in Schwarzweiß aus",
+                });
             }
             // ---------------- Ton
             Action::ToggleRecord => self.toggle_record(),
@@ -1379,14 +1462,15 @@ impl App {
                 c.start -= min;
             }
         }
-        // audio in the compound is kept on the parent tracks (simplification): only video goes inside
         let has_video = sub.video.iter().any(|t| !t.clips.is_empty());
-        if !has_video {
-            self.notify("Zusammengesetzte Clips brauchen mindestens einen Videoclip");
-            return;
-        }
+        let has_audio = sub.audio.iter().any(|t| !t.clips.is_empty());
+        // the mix settings of the outer timeline stay outside
+        sub.master_db = 0.0;
+        sub.ext = Default::default();
+        sub.subtitles.clear();
+        sub.blanking = 0.0;
         for t in sub.audio.iter_mut() {
-            t.clips.clear();
+            *t = Track { clips: std::mem::take(&mut t.clips), ..Track::new(t.id, TrackKind::Audio, 0) };
         }
         let mid = self.project.id();
         let fps = self.fps();
@@ -1402,10 +1486,10 @@ impl App {
             fps,
             width: self.project.settings.width,
             height: self.project.settings.height,
-            has_video: true,
-            has_audio: false,
-            audio_channels: 0,
-            sample_rate: 0,
+            has_video,
+            has_audio,
+            audio_channels: if has_audio { 2 } else { 0 },
+            sample_rate: if has_audio { 48000 } else { 0 },
             codec: "Zusammengesetzt".into(),
             audio_codec: String::new(),
             file_size: 0,
@@ -1427,17 +1511,31 @@ impl App {
             multicam: false,
             proxy: None,
         });
-        // remove video clips from the parent, place compound on lowest selected video track
-        let lowest = tl.video.iter().position(|t| t.clips.iter().any(|c| sel.contains(&c.id))).unwrap_or(0);
-        let video_ids: HashSet<Id> = tl.video.iter().flat_map(|t| t.clips.iter()).filter(|c| sel.contains(&c.id)).map(|c| c.id).collect();
-        edit_ops::delete_clips(self.tlm(), &video_ids, false);
+        // the clips move inside; picture and sound of the compound take their place (linked)
+        let low = |ts: &[Track]| ts.iter().position(|t| t.clips.iter().any(|c| sel.contains(&c.id))).unwrap_or(0);
+        let (lv, la) = (low(&tl.video), low(&tl.audio));
+        let ids: HashSet<Id> = tl.all_clips().filter(|c| sel.contains(&c.id)).map(|c| c.id).collect();
+        edit_ops::delete_clips(self.tlm(), &ids, false);
         let m = self.project.media(mid).cloned().unwrap();
-        let c = edit_ops::new_clip(&mut self.project, &m, min, max - min, 0.0);
-        let cid = c.id;
-        self.tlm().video[lowest].clips.push(c);
+        let link = if has_video && has_audio { Some(self.project.id()) } else { None };
+        let mut made = vec![];
+        for (on, video) in [(has_video, true), (has_audio, false)] {
+            if !on {
+                continue;
+            }
+            let mut c = edit_ops::new_clip(&mut self.project, &m, min, max - min, 0.0);
+            c.link = link;
+            made.push(c.id);
+            let tl = self.tlm();
+            if video {
+                tl.video[lv].clips.push(c);
+            } else {
+                tl.audio[la].clips.push(c);
+            }
+        }
         self.tlm().sort_clips();
         self.sel.clear();
-        self.sel.insert(cid);
+        self.sel.extend(made);
         self.label("Zusammengesetzter Clip");
         self.notify(format!("„{name}“ erstellt"));
     }
@@ -1635,7 +1733,7 @@ impl App {
                     self.notify(format!("Rendern abgeschlossen: {}", p.output));
                     if self.project.jobs.iter().any(|j| j.id == j.id && j.settings.open_folder_after) {
                         if let Some(dir) = std::path::Path::new(&p.output).parent() {
-                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            let _ = !crate::dlg::headless() && std::process::Command::new("explorer").arg(dir).spawn().is_ok();
                         }
                     }
                 }

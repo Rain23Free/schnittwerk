@@ -150,6 +150,7 @@ pub enum Drag {
 pub enum DragItem {
     Media(Vec<Id>),
     Fx(FxKind),
+    Plugin(Box<crate::ofx::PluginInfo>),
     Transition(TransitionKind),
     Title(TitleKind),
     Generator(GeneratorKind),
@@ -184,6 +185,7 @@ pub enum RenameTarget {
     Timeline(Id),
     Track(TrackKind, usize),
     GradeNode(Id, usize),
+    GradeGroup(Id),
     CompNode(Id, Id),
     Still(Id),
 }
@@ -199,6 +201,11 @@ pub struct ColorState {
     pub left_tab: usize,
     pub lut_search: String,
     pub sizing_mode: usize,
+    pub target: crate::grade_ui::GradeTarget,
+    pub hue_curve: usize,
+    pub pick: crate::grade_ui::Pick,
+    /// animated clips: (clip, grade at the playhead at the start of the frame, frame in the clip)
+    pub snaps: Vec<(Id, Grade, i64)>,
 }
 
 pub struct FxState {
@@ -320,13 +327,13 @@ pub fn project_hash(p: &Project) -> u64 {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
-        setup_style(&cc.egui_ctx);
+    pub fn new(ctx: &Context, screenshot: Option<PathBuf>) -> Self {
+        setup_style(ctx);
         let prefs: Prefs = std::fs::read_to_string(data_dir().join("einstellungen.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        cc.egui_ctx.set_zoom_factor(prefs.ui_scale.clamp(0.6, 2.0));
+        ctx.set_zoom_factor(prefs.ui_scale.clamp(0.6, 2.0));
         let mut project_path = None;
         let mut project = None;
         if screenshot.is_none() && prefs.open_last {
@@ -417,6 +424,10 @@ impl App {
                 left_tab: 0,
                 lut_search: String::new(),
                 sizing_mode: 0,
+                target: Default::default(),
+                hue_curve: 0,
+                pick: Default::default(),
+                snaps: vec![],
             },
             fx: FxState { selected: None, connecting: None, view_node: false, pan: egui::Vec2::ZERO },
             jobs: vec![],
@@ -456,6 +467,7 @@ impl App {
     // ------------------------------------------------------------ helpers
     pub fn notify(&mut self, msg: impl Into<String>) {
         let m = msg.into();
+        crate::report::said(&m);
         self.log.push(format!("{}  {}", now_string(), m));
         self.toast = Some((m, Instant::now()));
     }
@@ -534,7 +546,22 @@ impl App {
         a.default_shortcut().map(|(m, k)| Shortcut { ctrl: m.contains('c'), shift: m.contains('s'), alt: m.contains('a'), key: k.to_string() })
     }
     pub fn tex_from(&mut self, ctx: &Context, name: &str, key: u64, w: usize, h: usize, rgba: &[u8]) -> egui::TextureId {
-        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba);
+        // very large photos: the graphics card has a limit for the size of a picture
+        let max = ctx.input(|i| i.max_texture_side).max(256);
+        let k = w.max(h).div_ceil(max).max(1);
+        let img = if k == 1 {
+            egui::ColorImage::from_rgba_unmultiplied([w, h], rgba)
+        } else {
+            let (sw, sh) = ((w / k).max(1), (h / k).max(1));
+            let mut v = Vec::with_capacity(sw * sh * 4);
+            for y in 0..sh {
+                for x in 0..sw {
+                    let i = (y * k * w + x * k) * 4;
+                    v.extend_from_slice(&rgba[i..i + 4]);
+                }
+            }
+            egui::ColorImage::from_rgba_unmultiplied([sw, sh], &v)
+        };
         if let Some(t) = self.tex.get_mut(name) {
             if self.tex_keys.get(name) != Some(&key) {
                 t.set(img, egui::TextureOptions::LINEAR);
@@ -561,12 +588,12 @@ impl App {
                         let mut ts = TitleSettings::default();
                         ts.text = m.title.map(|t| t.name()).unwrap_or("Titel").to_string();
                         ts.size = 0.16;
-                        let t = crate::imgops::render_title(TitleKind::Text, &ts, 160, 90, 0.5);
+                        let t = crate::titles::render_title(TitleKind::Text, &ts, 160, 90, 50, 100);
                         crate::imgops::composite(&mut bg, &t, &Transform::default(), 1.0, 1.0);
                         bg
                     }
                 };
-                let f = crate::media::Frame { w: 160, h: 90, rgba: img.to_rgba8() };
+                let f = crate::media::Frame { w: 160, h: 90, rgba: img.to_rgba8(), deep: vec![] };
                 self.thumbs.set(m.id, f.clone());
                 Some(Arc::new(f))
             }
@@ -594,6 +621,12 @@ impl App {
         if self.screenshot.is_some() {
             return;
         }
+        if self.x.team.as_ref().is_some_and(|t| Some(&t.file) == self.project_path.as_ref()) {
+            self.team_save();
+            self.last_save = Instant::now();
+            self.notify("Wird mit dem gemeinsamen Projekt abgeglichen …");
+            return;
+        }
         let path = match &self.project_path {
             Some(p) => p.clone(),
             None => {
@@ -604,7 +637,7 @@ impl App {
         };
         self.project.modified = now_string();
         match serde_json::to_string(&self.project) {
-            Ok(s) => match std::fs::write(&path, s) {
+            Ok(s) => match crate::more_ui::write_project(&path, &s, Some(&crate::more_ui::backup_dir(&path))) {
                 Ok(_) => {
                     self.project_path = Some(path.clone());
                     self.prefs.last_project = Some(path.to_string_lossy().to_string());
@@ -621,10 +654,12 @@ impl App {
     pub fn load_project(&mut self, path: PathBuf) {
         match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Project>(&s).map_err(|e| e.to_string())) {
             Ok(p) => {
+                self.team_leave();
                 if self.dirty {
                     self.save_project();
                 }
                 self.stop();
+                self.color.snaps.clear();
                 self.project = p;
                 self.project_path = Some(path.clone());
                 self.after_project_switch();
@@ -650,10 +685,12 @@ impl App {
         self.fx.selected = None;
     }
     pub fn new_project(&mut self, name: &str) {
+        self.team_leave();
         if self.dirty {
             self.save_project();
         }
         self.stop();
+        self.color.snaps.clear();
         self.project = Project::new(name);
         self.project_path = None;
         self.after_project_switch();
@@ -673,6 +710,10 @@ impl App {
             })
             .filter(|f| crate::media::is_media_file(&f.to_string_lossy()))
             .collect();
+        // a RAW recording is one file per picture: only its first one is imported
+        let raw: std::collections::HashSet<PathBuf> = files.iter().filter(|f| crate::media::ext_of(&f.to_string_lossy()) == "dng").cloned().collect();
+        let single = |f: &PathBuf| crate::dng::head(&f.to_string_lossy()).is_ok_and(|h| h.fps.is_none());
+        let files: Vec<PathBuf> = files.into_iter().filter(|f| !raw.contains(f) || !crate::dng::is_follower(f, &raw) || single(f)).collect();
         if files.is_empty() {
             self.notify("Keine unterstützten Mediendateien gefunden");
             return;
@@ -816,7 +857,7 @@ impl App {
             }
         }
         self.mixer_built_for = project_hash(&self.project);
-        self.mixer_audio_ready = self.audio_cache.bufs.lock().unwrap().values().filter(|v| v.is_some()).count();
+        self.mixer_audio_ready = self.audio_cache.ready_count();
         if !source {
             self.x.last_play_start = Some(start_pos as i64);
         }
@@ -845,7 +886,7 @@ impl App {
         }
     }
     pub fn shuttle(&mut self, dir: f64) {
-        let source = self.page == Page::Media || (self.play.as_ref().is_some_and(|p| p.source));
+        let source = self.page == Page::Media || (self.page == Page::Cut && self.show_source && self.source.media.is_some()) || (self.play.as_ref().is_some_and(|p| p.source));
         let cur = self.play.as_ref().map(|p| p.rate).unwrap_or(0.0);
         let rate = if cur == 0.0 || cur.signum() != dir.signum() {
             dir
@@ -925,7 +966,7 @@ impl App {
             self.tlm().playhead = f.floor() as i64;
             // keep the mixer in sync with edits
             if p.audio && self.frame_no % 15 == 0 {
-                let ready = self.audio_cache.bufs.lock().unwrap().values().filter(|v| v.is_some()).count();
+                let ready = self.audio_cache.ready_count();
                 if ready != self.mixer_audio_ready {
                     let mx = Mixer::from_timeline(&self.project, self.tl(), &self.audio_cache);
                     let mut s = self.engine.shared.lock().unwrap();
@@ -969,6 +1010,12 @@ impl App {
         }
         if matches!(self.drag, Drag::None) {
             let h = project_hash(&self.project);
+            if h != self.undo_hash && self.team_guard() {
+                self.undo_label = None;
+                self.undo_hash = project_hash(&self.project);
+                self.undo_base = self.project.clone();
+                return;
+            }
             if h != self.undo_hash {
                 let label = self.undo_label.take().unwrap_or_else(|| "Bearbeitung".into());
                 let prev = std::mem::replace(&mut self.undo_base, self.project.clone());
@@ -986,6 +1033,7 @@ impl App {
     }
     pub fn do_undo(&mut self) {
         if let Some((label, p)) = self.undo.pop() {
+            self.color.snaps.clear();
             let cur = std::mem::replace(&mut self.project, p);
             self.redo.push((label.clone(), cur));
             self.undo_base = self.project.clone();
@@ -999,6 +1047,7 @@ impl App {
     }
     pub fn do_redo(&mut self) {
         if let Some((label, p)) = self.redo.pop() {
+            self.color.snaps.clear();
             let cur = std::mem::replace(&mut self.project, p);
             self.undo.push((label.clone(), cur));
             self.undo_base = self.project.clone();
@@ -1274,6 +1323,8 @@ impl App {
             }
             let name = format!("{}{}", self.project.name, if self.dirty { " •" } else { "" });
             let tlname = self.tl().name.clone();
+            self.team_badge(ui);
+            self.update_badge(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 match self.page {
                     Page::Edit | Page::Cut | Page::Fx => {
@@ -1318,16 +1369,14 @@ impl App {
     }
 
     pub fn set_lut(&mut self, lut: Option<String>) {
-        let Some(cid) = self.color_clip() else {
-            self.notify("Kein Clip am Playhead");
+        let ni = self.color.node;
+        let Some(g) = self.grade_mut() else {
+            self.notify(self.grade_missing());
             return;
         };
-        let ni = self.color.node;
-        if let Some(c) = self.tlm().clip_mut(cid) {
-            let n = ni.min(c.grade.nodes.len().saturating_sub(1));
-            if let Some(node) = c.grade.nodes.get_mut(n) {
-                node.lut = lut;
-            }
+        let n = ni.min(g.nodes.len().saturating_sub(1));
+        if let Some(node) = g.nodes.get_mut(n) {
+            node.lut = lut;
         }
         self.label("LUT");
     }
@@ -1455,7 +1504,7 @@ pub fn draw_page_icon(p: &egui::Painter, pg: Page, c: egui::Pos2, col: Color32) 
     }
 }
 
-fn setup_style(ctx: &Context) {
+pub fn setup_style(ctx: &Context) {
     let mut fonts = egui::FontDefinitions::default();
     for (name, file) in [("segoe", "C:\\Windows\\Fonts\\segoeui.ttf"), ("segoesym", "C:\\Windows\\Fonts\\seguisym.ttf")] {
         if let Ok(b) = std::fs::read(file) {
@@ -1638,6 +1687,13 @@ pub fn demo_project() -> Project {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+}
+
+impl App {
+    /// one frame of the whole program
+    pub fn tick(&mut self, ctx: &Context) {
         self.frame_no += 1;
         // screenshot mode
         if let Some((path, n, sent)) = &mut self.screenshot {
@@ -1664,6 +1720,7 @@ impl eframe::App for App {
                 std::process::exit(1);
             }
         }
+        self.grade_keys_begin();
         self.poll_import();
         self.poll_jobs();
         self.poll_scenes();
@@ -1716,6 +1773,7 @@ impl eframe::App for App {
         self.proc_window(ctx);
         self.render_window(ctx);
         self.extra_windows(ctx);
+        self.strip_window(ctx);
         self.dialogs(ctx);
         self.xdialogs(ctx);
         self.debug_menu(ctx);
@@ -1725,6 +1783,7 @@ impl eframe::App for App {
                 let txt = match &*item {
                     DragItem::Media(v) => format!("{} Clip(s)", v.len()),
                     DragItem::Fx(k) => k.name().to_string(),
+                    DragItem::Plugin(p) => p.label.clone(),
                     DragItem::Transition(k) => k.name().to_string(),
                     DragItem::Title(k) => k.name().to_string(),
                     DragItem::Generator(k) => k.name().to_string(),
@@ -1743,15 +1802,19 @@ impl eframe::App for App {
         }
         let q = std::mem::take(&mut self.queue);
         for a in q {
-            self.run_action(ctx, a);
+            self.do_action(ctx, a);
         }
+        self.grade_keys_end();
         self.track_undo(ctx);
         // title
         if self.frame_no % 30 == 1 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("Schnittwerk – {}{}", self.project.name, if self.dirty { " *" } else { "" })));
         }
-        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && self.screenshot.is_none() {
-            self.save_project();
+        if ctx.input(|i| i.viewport().close_requested()) && self.screenshot.is_none() {
+            self.team_leave();
+            if self.dirty {
+                self.save_project();
+            }
         }
         if self.recorder.is_some() || !self.jobs.is_empty() || self.pending_import.is_some() || self.audio_cache.is_loading() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

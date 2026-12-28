@@ -5,7 +5,7 @@ use std::collections::HashSet;
 pub fn trim_head(c: &mut Clip, d: i64, fps: f64) {
     let d = d.min(c.duration - 1);
     if !c.reverse && !c.freeze {
-        c.source_in += d as f64 / fps * c.speed;
+        c.source_in += c.src_offset(d as f64, fps);
     }
     c.start += d;
     c.duration -= d;
@@ -16,7 +16,7 @@ pub fn trim_head(c: &mut Clip, d: i64, fps: f64) {
 pub fn trim_tail(c: &mut Clip, d: i64, fps: f64) {
     let d = d.min(c.duration - 1);
     if c.reverse && !c.freeze {
-        c.source_in += d as f64 / fps * c.speed;
+        c.source_in += c.source_len(fps) - c.src_offset((c.duration - d) as f64, fps);
     }
     c.duration -= d;
     c.fade_out = c.fade_out.min(c.duration);
@@ -538,14 +538,15 @@ pub fn export_edl(p: &Project, tl: &Timeline) -> String {
         for c in &t.clips {
             let name = p.media(c.media).map(|m| m.name.clone()).unwrap_or_default();
             let src_a = (c.source_in * fps).round() as i64;
-            let src_b = src_a + (c.duration as f64 * c.speed).round() as i64;
+            let src_b = src_a + (c.source_len(fps) * fps).round() as i64;
             s += &format!(
-                "{:03}  AX       V     C        {} {} {} {}\n* FROM CLIP NAME: {}\n\n",
+                "{:03}  AX       V     C        {} {} {} {}\n{}* FROM CLIP NAME: {}\n\n",
                 n,
                 fmt_tc(src_a, fps),
                 fmt_tc(src_b, fps),
                 fmt_tc(c.start + tl.start_tc, fps),
                 fmt_tc(c.end() + tl.start_tc, fps),
+                if (c.speed - 1.0).abs() > 1e-6 { format!("M2   AX       {:05.1}                {}\n", c.speed * fps, fmt_tc(src_a, fps)) } else { String::new() },
                 name
             );
             n += 1;
@@ -555,14 +556,15 @@ pub fn export_edl(p: &Project, tl: &Timeline) -> String {
         for c in &t.clips {
             let name = p.media(c.media).map(|m| m.name.clone()).unwrap_or_default();
             let src_a = (c.source_in * fps).round() as i64;
-            let src_b = src_a + (c.duration as f64 * c.speed).round() as i64;
+            let src_b = src_a + (c.source_len(fps) * fps).round() as i64;
             s += &format!(
-                "{:03}  AX       A     C        {} {} {} {}\n* FROM CLIP NAME: {}\n\n",
+                "{:03}  AX       A     C        {} {} {} {}\n{}* FROM CLIP NAME: {}\n\n",
                 n,
                 fmt_tc(src_a, fps),
                 fmt_tc(src_b, fps),
                 fmt_tc(c.start + tl.start_tc, fps),
                 fmt_tc(c.end() + tl.start_tc, fps),
+                if (c.speed - 1.0).abs() > 1e-6 { format!("M2   AX       {:05.1}                {}\n", c.speed * fps, fmt_tc(src_a, fps)) } else { String::new() },
                 name
             );
             n += 1;

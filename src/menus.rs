@@ -139,7 +139,7 @@ impl App {
         });
             self.mi(ui, Action::ShowConsole);
         });
-        self.mis(ui, &[Action::ExtrasManager, Action::CheckUpdates]);
+        self.mis(ui, &[Action::ExtrasManager, Action::CheckUpdates, Action::ReportError]);
         ui.separator();
         self.mi(ui, Action::Quit);
     }
@@ -160,7 +160,7 @@ impl App {
         });
         self.mi(ui, Action::ProjectManager);
         ui.separator();
-        self.mis(ui, &[Action::SaveProject, Action::SaveProjectAs, Action::TimelineBackup, Action::RevertSaved]);
+        self.mis(ui, &[Action::SaveProject, Action::SaveProjectAs, Action::TimelineBackup, Action::RevertSaved, Action::OpenBackup]);
         ui.separator();
         self.mis(ui, &[Action::ProjectSettings, Action::ProjectNotes]);
         ui.menu_button("Zusammenarbeit", |ui| {
@@ -179,7 +179,7 @@ impl App {
     fn menu_material(&mut self, ui: &mut Ui) {
         self.mis(ui, &[Action::ImportMedia, Action::ImportFolder, Action::CloneMedia]);
         ui.menu_button("Listen laden", |ui| {
-            self.mis(ui, &[Action::ImportEdl, Action::ImportMetaCsv]);
+            self.mis(ui, &[Action::ImportExchange, Action::ImportEdl, Action::ImportMetaCsv]);
         });
         ui.separator();
         self.mis(ui, &[Action::NewBin, Action::NewSmartBin, Action::FindInPool]);
@@ -426,6 +426,7 @@ impl App {
         ui.menu_button("Farbe zuweisen", |ui| self.clip_color_menu(ui));
         ui.separator();
         ui.menu_button("Tempo", |ui| self.mis(ui, &[Action::ChangeSpeed, Action::FreezeFrame, Action::ReverseClip, Action::SpeedReset, Action::Speed50, Action::Speed200]));
+        ui.menu_button("Tempo-Rampe", |ui| self.mis(ui, &[Action::RampSlowMiddle, Action::RampFaster, Action::RampSlower, Action::RampRemove]));
         ui.menu_button("Lage im Bild", |ui| {
             self.mis(ui, &[Action::StabilizeClip, Action::ResetTransform]);
         });
@@ -447,7 +448,7 @@ impl App {
         });
         ui.separator();
         ui.menu_button("Zusammenfassen", |ui| {
-            self.mis(ui, &[Action::NewCompound, Action::NewFxClip, Action::OpenInTimeline]);
+            self.mis(ui, &[Action::NewCompound, Action::NewFxClip, Action::AddAdjustment, Action::OpenInTimeline]);
             ui.separator();
             self.mis(ui, &[Action::DecomposeClip, Action::DecomposeLayers]);
         });
@@ -594,7 +595,7 @@ impl App {
         });
         ui.separator();
         ui.menu_button("Untertitel", |ui| {
-            self.mis(ui, &[Action::AddSubtitle, Action::ToggleSubtitles]);
+            self.mis(ui, &[Action::AddSubtitle, Action::SpeechSubtitles, Action::ToggleSubtitles]);
             let on = !self.x.hide_sub_lane;
             self.mi_check(ui, Action::ToggleSubLane, on);
             let on = self.x.spell_check;
@@ -627,7 +628,7 @@ impl App {
             self.mi(ui, Action::SaveGradePreset);
         });
         ui.menu_button("LUT", |ui| {
-            self.mis(ui, &[Action::ApplyLut, Action::RemoveLut]);
+            self.mis(ui, &[Action::ApplyLut, Action::RemoveLut, Action::ExportCube]);
             ui.menu_button("Mitgelieferte LUTs", |ui| {
             for l in crate::color::BUILTIN_LUTS {
                 if ui.button(l.trim_start_matches("builtin:")).clicked() {
@@ -637,7 +638,9 @@ impl App {
             }
         });
         });
-        ui.menu_button("Node", |ui| self.mis(ui, &[Action::AddSerialNode, Action::AddNodeBefore, Action::DeleteGradeNode, Action::ToggleGradeNode, Action::ResetGradeNode, Action::RenameNode, Action::ToggleMatte]));
+        ui.menu_button("Node", |ui| self.mis(ui, &[Action::AddSerialNode, Action::AddNodeBefore, Action::AddParallelNode, Action::AddLayerNode, Action::DeleteGradeNode, Action::ToggleGradeNode, Action::ResetGradeNode, Action::RenameNode, Action::ToggleMatte]));
+        ui.menu_button("Farbe animieren", |ui| self.mis(ui, &[Action::GradeKeyToggle, Action::GradeKeyPrev, Action::GradeKeyNext, Action::GradeKeysClear]));
+        ui.menu_button("Farbgruppe", |ui| self.mis(ui, &[Action::GroupNew, Action::GroupLeave, Action::NextGradeTarget]));
         ui.menu_button("Grade übertragen", |ui| {
             self.mis(ui, &[Action::CopyGrade, Action::PasteGrade, Action::ApplyPrevGrade, Action::ApplyPrev2Grade]);
             ui.separator();
@@ -697,6 +700,7 @@ impl App {
         });
             self.mis(ui, &[Action::PreviewMemory, Action::OriginalMemory]);
         });
+        ui.menu_button("KI-Maske", |ui| self.mis(ui, &[Action::AiMaskPerson, Action::AiMaskObject, Action::AiMaskCompute, Action::AiMaskClear]));
         ui.menu_button("Maske verfolgen", |ui| self.mis(ui, &[Action::TrackForward, Action::TrackBackward, Action::TrackClear]));
         ui.menu_button("Farbe in festen Stufen", |ui| {
             let on = self.x.printer_lights;
@@ -729,6 +733,12 @@ impl App {
                 Action::CompAddMerge,
                 Action::CompAddEllipse,
                 Action::CompAddRect,
+                Action::CompAddMedia,
+                Action::CompAddEffect,
+                Action::CompAddPlane3D,
+                Action::CompAddScene3D,
+                Action::CompAddNoise,
+                Action::CompAddParticles,
             ]);
         });
             self.mis(ui, &[Action::CompDeleteNode, Action::MacroEditor]);
@@ -846,6 +856,8 @@ impl App {
         });
         ui.separator();
         ui.menu_button("Flüssiger abspielen", |ui| {
+            let on = !self.prefs.x.gpu_off;
+            self.mi_check(ui, Action::ToggleGpu, on);
             ui.menu_button("Schärfe der Timeline", |ui| {
             let r = self.play_res;
             self.mi_check(ui, Action::ResFull, r == 1);
@@ -1160,7 +1172,7 @@ impl App {
     fn menu_output(&mut self, ui: &mut Ui) {
         self.mis(ui, &[Action::QuickExport, Action::ExportFrame]);
         ui.menu_button("Listen und Texte", |ui| {
-            self.mis(ui, &[Action::ExportEdl, Action::ExportSrt, Action::ExportMetaTimeline, Action::ExportMetaPool]);
+            self.mis(ui, &[Action::ExportOtio, Action::ExportXml, Action::ExportEdl, Action::ExportSrt, Action::ExportMetaTimeline, Action::ExportMetaPool]);
         });
         ui.separator();
         self.mi(ui, Action::BurnIn);

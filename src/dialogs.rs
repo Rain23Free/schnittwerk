@@ -97,7 +97,7 @@ impl App {
                                         ui.close();
                                     }
                                     if ui.button("Exportieren …").clicked() {
-                                        if let Some(dst) = rfd::FileDialog::new().set_file_name(format!("{name}.swproj")).save_file() {
+                                        if let Some(dst) = crate::dlg::file().set_file_name(format!("{name}.swproj")).save_file() {
                                             let _ = std::fs::copy(p, dst);
                                         }
                                         ui.close();
@@ -217,29 +217,28 @@ impl App {
                                     ui.end_row();
                                 }
                                 2 => {
-                                    ui.label("Farbwissenschaft");
-                                    egui::ComboBox::from_id_salt("pscs").selected_text(&draft.color_science).show_ui(ui, |ui| {
-                                        for m in ["YRGB", "YRGB farbverwaltet"] {
-                                            ui.selectable_value(&mut draft.color_science, m.to_string(), m);
-                                        }
-                                    });
-                                    ui.end_row();
                                     ui.label("Timeline-Farbraum");
-                                    egui::ComboBox::from_id_salt("pstcs").selected_text(&draft.timeline_colorspace).show_ui(ui, |ui| {
-                                        for m in ["Rec.709 Gamma 2.4", "Rec.709 (Szene)", "sRGB", "Rec.2020"] {
+                                    let hdr = draft.hdr();
+                                    egui::ComboBox::from_id_salt("pstcs").width(230.0).selected_text(TL_SPACES[hdr as usize]).show_ui(ui, |ui| {
+                                        for m in TL_SPACES {
                                             ui.selectable_value(&mut draft.timeline_colorspace, m.to_string(), m);
                                         }
                                     });
                                     ui.end_row();
-                                    ui.label("Ausgabe-Farbraum");
-                                    egui::ComboBox::from_id_salt("psocs").selected_text(&draft.output_colorspace).show_ui(ui, |ui| {
-                                        for m in ["Wie Timeline", "Rec.709 Gamma 2.4", "sRGB"] {
-                                            ui.selectable_value(&mut draft.output_colorspace, m.to_string(), m);
-                                        }
-                                    });
-                                    ui.end_row();
-                                    ui.label(RichText::new("Tipp").color(TXT_DIM));
-                                    ui.label(RichText::new("Log-Material (z. B. S-Log3) per LUT auf der Farbseite umwandeln.").color(TXT_DIM));
+                                    if hdr > 0 {
+                                        ui.label("Hellster Punkt");
+                                        ui.add(egui::DragValue::new(&mut draft.hdr_nits).range(400..=4000).speed(10).suffix(" Nits"));
+                                        ui.end_row();
+                                    }
+                                    ui.label(RichText::new("Hinweis").color(TXT_DIM));
+                                    ui.label(
+                                        RichText::new(if hdr > 0 {
+                                            "Alle Dateien, Titel und Untertitel werden selbst in den HDR-Farbraum gewandelt.\nDie Vorschau zeigt eine Umrechnung für normale Bildschirme.\nHDR-Ausgabe: H.265 10 Bit, AV1, ProRes oder DNxHR HQX. Andere Formate werden als SDR ausgegeben.\nBestehende Farbkorrekturen wirken in HDR anders und müssen neu beurteilt werden."
+                                        } else {
+                                            "Log-Material: im Inspektor unter „Datei“ angeben, worin aufgenommen wurde."
+                                        })
+                                        .color(TXT_DIM),
+                                    );
                                     ui.end_row();
                                 }
                                 3 => {
@@ -355,7 +354,7 @@ impl App {
                                     });
                                     if ui.button("Projektordner öffnen").clicked() {
                                         let _ = std::fs::create_dir_all(projects_dir());
-                                        let _ = std::process::Command::new("explorer").arg(projects_dir()).spawn();
+                                        let _ = !crate::dlg::headless() && std::process::Command::new("explorer").arg(projects_dir()).spawn().is_ok();
                                     }
                                 }
                                 1 => {
@@ -686,8 +685,14 @@ impl App {
                                     }
                                 }
                                 RenameTarget::GradeNode(cid, i) => {
-                                    if let Some(n) = self.tlm().clip_mut(cid).and_then(|c| c.grade.nodes.get_mut(i)) {
+                                    let n = if cid == 0 { self.grade_mut().and_then(|g| g.nodes.get_mut(i)) } else { self.tlm().clip_mut(cid).and_then(|c| c.grade.nodes.get_mut(i)) };
+                                    if let Some(n) = n {
                                         n.label = t;
+                                    }
+                                }
+                                RenameTarget::GradeGroup(id) => {
+                                    if let Some(g) = self.project.ext.groups.iter_mut().find(|g| g.id == id) {
+                                        g.name = t;
                                     }
                                 }
                                 RenameTarget::CompNode(cid, nid) => {
@@ -973,7 +978,7 @@ const MANUAL: &[(&str, &str)] = &[
     ),
     (
         "Untertitel",
-        "Spuren → Untertitel → „Untertitel-Fenster“ (oder „▭ Untertitel“ oben auf der Edit-Seite). „＋ Am Playhead“ (Strg+Alt+T) legt einen Untertitel an; Anfang/Ende per Ziehen, Eingabe oder ⇤ ⇥ (auf Playhead). SRT-Dateien lassen sich importieren und exportieren. Schrift, Größe, Höhe und Hintergrund gelten für die ganze Timeline. Untertitel erscheinen als gelbe Balken unter dem Lineal.",
+        "Spuren → Untertitel → „Untertitel-Fenster“ (oder „▭ Untertitel“ oben auf der Edit-Seite). „+ Am Playhead“ (Strg+Alt+T) legt einen Untertitel an; Anfang/Ende per Ziehen, Eingabe oder ⇤ ⇥ (auf Playhead). SRT-Dateien lassen sich importieren und exportieren. Schrift, Größe, Höhe und Hintergrund gelten für die ganze Timeline. Untertitel erscheinen als gelbe Balken unter dem Lineal.",
     ),
     (
         "Werkzeuge",

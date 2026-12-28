@@ -256,11 +256,27 @@ actions! {
     CompAddMerge, "Knoten: Zusammenführen", None;
     CompAddEllipse, "Knoten: Ellipsen-Maske", None;
     CompAddRect, "Knoten: Rechteck-Maske", None;
+    CompAddMedia, "Knoten: Medium aus dem Pool", None;
+    CompAddEffect, "Knoten: Effekt", None;
+    CompAddPlane3D, "Knoten: Fläche im Raum (3D)", None;
+    CompAddNoise, "Knoten: Wolken", None;
+    CompAddParticles, "Knoten: Partikel", None;
+    CompAddScene3D, "Knoten: 3D-Szene", None;
     CompDeleteNode, "Ausgewählten Knoten löschen", None;
     CompReset, "Komposition zurücksetzen", None;
     // Farbe
     AddSerialNode, "Node dahinter einsetzen", Some(("a", "S"));
     AddNodeBefore, "Node davor einsetzen", Some(("s", "S"));
+    AddParallelNode, "Node daneben einsetzen (parallel)", Some(("a", "P"));
+    AddLayerNode, "Node als Ebene darüber einsetzen", Some(("a", "E"));
+    GradeKeyToggle, "Farb-Keyframe setzen oder entfernen", None;
+    GradeKeyPrev, "Voriger Farb-Keyframe", None;
+    GradeKeyNext, "Nächster Farb-Keyframe", None;
+    GradeKeysClear, "Farb-Keyframes des Clips löschen", None;
+    GroupNew, "Auswahl zu neuer Farbgruppe", None;
+    GroupLeave, "Aus der Farbgruppe nehmen", None;
+    NextGradeTarget, "Clip, Gruppe oder Timeline bearbeiten", None;
+    ExportCube, "Farbe als LUT sichern (.cube) …", None;
     DeleteGradeNode, "Node löschen", None;
     ToggleGradeNode, "Node ein/aus", Some(("c", "D"));
     ResetGradeNode, "Node zurücksetzen", None;
@@ -300,6 +316,8 @@ actions! {
 
     // ================= erweiterte Menüs
     CheckUpdates, "Nach Updates suchen …", None;
+    ReportError, "Fehler melden …", None;
+    ToggleGpu, "Bilder auf der Grafikkarte rechnen", None;
     ExtrasManager, "Zusätze verwalten …", None;
     NewSmartBin, "Neuer Such-Bin …", None;
     CloseTimeline, "Timeline schließen", None;
@@ -385,6 +403,17 @@ actions! {
     SelectTransitions, "Übergänge wählen", None;
     SplitClips, "Ausgewählte Clips schneiden", Some(("c", "Backslash"));
     JoinClips, "Schnitt wieder zusammenfügen", Some(("a", "Backslash"));
+    OpenBackup, "Früheren Stand öffnen …", None;
+    ImportExchange, "Timeline (OTIO, XML) importieren …", None;
+    ExportOtio, "Timeline als OpenTimelineIO exportieren …", None;
+    ExportXml, "Timeline als Final-Cut-7-XML exportieren …", None;
+    SpeechSubtitles, "Untertitel aus Sprache erzeugen …", None;
+    AddAdjustment, "Anpassungsclip einsetzen", None;
+    RampSlowMiddle, "Rampe: Mitte in Zeitlupe", None;
+    RampFaster, "Rampe: immer schneller", None;
+    RampSlower, "Rampe: immer langsamer", None;
+    RampRemove, "Rampe entfernen", None;
+    MasterStrip, "Kanalzug der Summe", None;
     RemoveSilence, "Stille entfernen …", None;
     Voiceover, "Sprecherton aufnehmen …", None;
     TrackHeightUp, "Spurhöhe vergrößern", None;
@@ -511,6 +540,10 @@ actions! {
     TrackForward, "Maske vorwärts verfolgen", None;
     TrackBackward, "Maske rückwärts verfolgen", None;
     TrackClear, "Verfolgung löschen", None;
+    AiMaskPerson, "KI-Maske: Person erkennen", None;
+    AiMaskObject, "KI-Maske: Gegenstand anklicken", None;
+    AiMaskCompute, "KI-Maske neu berechnen", None;
+    AiMaskClear, "KI-Maske löschen", None;
     BusFormat, "Kanäle der Summen …", None;
     BusAssign, "Spuren auf Summen legen …", None;
     MixerPresets, "Mischpult-Vorlagen …", None;

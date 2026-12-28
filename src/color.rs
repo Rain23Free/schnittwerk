@@ -228,6 +228,15 @@ fn tbl(t: &[f32], v: f32) -> f32 {
     t[i] * (1.0 - f) + t[i + 1] * f
 }
 
+/// h in degrees, s and l 0..1
+pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    [0.0, 8.0, 4.0].map(|n: f32| {
+        let k = (n + h / 30.0).rem_euclid(12.0);
+        l - c * 0.5 * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
+    })
+}
+
 pub fn rgb_to_hsl(c: [f32; 3]) -> (f32, f32, f32) {
     let max = c[0].max(c[1]).max(c[2]);
     let min = c[0].min(c[1]).min(c[2]);
@@ -247,21 +256,26 @@ pub fn rgb_to_hsl(c: [f32; 3]) -> (f32, f32, f32) {
     (h, s.clamp(0.0, 1.0), l)
 }
 
-struct Prepared<'a> {
-    n: &'a GradeNode,
-    cy: Option<Vec<f32>>,
-    cr: Option<Vec<f32>>,
-    cg: Option<Vec<f32>>,
-    cb: Option<Vec<f32>>,
-    lut: Option<Arc<Lut3d>>,
-    builtin: Option<String>,
-    lift: [f32; 3],
-    gamma: [f32; 3],
-    gain: [f32; 3],
-    offset: [f32; 3],
+pub(crate) struct Prepared<'a> {
+    pub n: &'a GradeNode,
+    pub cy: Option<Vec<f32>>,
+    pub cr: Option<Vec<f32>>,
+    pub cg: Option<Vec<f32>>,
+    pub cb: Option<Vec<f32>>,
+    pub lut: Option<Arc<Lut3d>>,
+    pub builtin: Option<String>,
+    pub lift: [f32; 3],
+    pub gamma: [f32; 3],
+    pub gain: [f32; 3],
+    pub offset: [f32; 3],
+    pub hc: [Option<Vec<f32>>; 6],
+    pub any_hc: bool,
+    pub any_log: bool,
+    pub any_zone: bool,
+    pub cst: Option<crate::colorspace::Transform>,
 }
 
-fn prepare(n: &GradeNode) -> Prepared<'_> {
+pub(crate) fn prepare(n: &GradeNode) -> Prepared<'_> {
     let lm = n.lum_mix;
     let lift = [n.lift.r + n.lift.y * lm, n.lift.g + n.lift.y * lm, n.lift.b + n.lift.y * lm];
     let gamma = [n.gamma.r + n.gamma.y * lm, n.gamma.g + n.gamma.y * lm, n.gamma.b + n.gamma.y * lm];
@@ -285,13 +299,135 @@ fn prepare(n: &GradeNode) -> Prepared<'_> {
         gamma,
         gain,
         offset,
+        any_hc: n.x.hc.iter().any(|c| !c.is_empty()),
+        hc: std::array::from_fn(|i| hue_table(&n.x.hc[i], i < 3)),
+        any_log: n.x.log.iter().any(|w| *w != Wheel::zero()),
+        any_zone: n.x.zones.iter().any(|z| *z != [0.0, 1.0]),
+        cst: n.x.cst.enabled.then(|| crate::colorspace::Transform::new(&n.x.cst)),
     }
+}
+
+/// table for the hue curves; hue curves are closed (0° = 360°)
+pub fn hue_table(pts: &[[f32; 2]], cyclic: bool) -> Option<Vec<f32>> {
+    if pts.is_empty() {
+        return None;
+    }
+    let mut p = pts.to_vec();
+    p.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    if cyclic {
+        let (f, l) = (p[0], p[p.len() - 1]);
+        p.insert(0, [l[0] - 1.0, l[1]]);
+        p.push([f[0] + 1.0, f[1]]);
+    } else {
+        if p[0][0] > 0.0 {
+            let y = p[0][1];
+            p.insert(0, [0.0, y]);
+        }
+        let l = p[p.len() - 1];
+        if l[0] < 1.0 {
+            p.push([1.0, l[1]]);
+        }
+    }
+    curve_table(&p)
+}
+
+/// neutral positions of the six zones on the 0..1 picture scale
+const ZONE_POS: [f32; 6] = [0.0, 0.14, 0.32, 0.55, 0.78, 1.0];
+
+#[inline]
+fn rotate_hue(c: [f32; 3], deg: f32) -> [f32; 3] {
+    let i = 0.596 * c[0] - 0.274 * c[1] - 0.322 * c[2];
+    let q = 0.211 * c[0] - 0.523 * c[1] + 0.312 * c[2];
+    let yy = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    let (s, co) = (-deg).to_radians().sin_cos();
+    let i2 = i * co - q * s;
+    let q2 = i * s + q * co;
+    [yy + 0.956 * i2 + 0.621 * q2, yy - 0.272 * i2 - 0.647 * q2, yy - 1.106 * i2 + 1.703 * q2]
+}
+
+#[inline]
+fn extra_px(p: &Prepared, mut c: [f32; 3]) -> [f32; 3] {
+    let x = &p.n.x;
+    let luma3 = |c: &[f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    if p.any_log {
+        let y = luma3(&c);
+        let lo = 1.0 - smoothstep(x.log_low - 0.15, x.log_low + 0.15, y);
+        let hi = smoothstep(x.log_high - 0.15, x.log_high + 0.15, y);
+        let mid = (1.0 - lo - hi).max(0.0);
+        for (w, k) in x.log.iter().zip([lo, mid, hi]) {
+            c[0] += (w.r + w.y) * k;
+            c[1] += (w.g + w.y) * k;
+            c[2] += (w.b + w.y) * k;
+        }
+    }
+    if p.any_zone {
+        let y = luma3(&c).clamp(0.0, 1.0);
+        let i = ZONE_POS.iter().rposition(|z| *z <= y).unwrap_or(0).min(4);
+        let t = smoothstep(ZONE_POS[i], ZONE_POS[i + 1], y);
+        let ev = x.zones[i][0] * (1.0 - t) + x.zones[i + 1][0] * t;
+        let sat = x.zones[i][1] * (1.0 - t) + x.zones[i + 1][1] * t;
+        let g = 2f32.powf(ev / 2.4);
+        let l = luma3(&c) * g;
+        c = c.map(|v| l + (v * g - l) * sat);
+    }
+    if p.any_hc {
+        let cl = c.map(|v| v.clamp(0.0, 1.0));
+        let (h, _, _) = rgb_to_hsl(cl);
+        let h = h / 360.0;
+        let (mx, mn) = (cl[0].max(cl[1]).max(cl[2]), cl[0].min(cl[1]).min(cl[2]));
+        let s = if mx > 1e-4 { (mx - mn) / mx } else { 0.0 };
+        let y = luma3(&c);
+        // greys have no usable hue
+        let w = smoothstep(0.02, 0.12, s);
+        let at = |i: usize, v: f32| p.hc[i].as_ref().map(|t| tbl(t, v) - 0.5);
+        let mut sat = 1.0;
+        let mut lum = 0.0;
+        if let Some(v) = at(1, h) {
+            sat *= 1.0 + v * 2.0 * w;
+        }
+        if let Some(v) = at(3, y) {
+            sat *= 1.0 + v * 2.0;
+        }
+        if let Some(v) = at(4, s) {
+            sat *= 1.0 + v * 2.0;
+        }
+        if let Some(v) = at(2, h) {
+            lum += v * 2.0 * w;
+        }
+        if let Some(v) = at(5, s) {
+            lum += v * 2.0;
+        }
+        if let Some(v) = at(0, h) {
+            if v != 0.0 {
+                c = rotate_hue(c, v * 120.0 * w);
+            }
+        }
+        if sat != 1.0 {
+            c = c.map(|v| y + (v - y) * sat);
+        }
+        if lum != 0.0 {
+            let g = 2f32.powf(lum);
+            c = c.map(|v| v * g);
+        }
+    }
+    if x.clip_high > 0.0 {
+        let k = 1.0 - x.clip_high * 0.5;
+        c = c.map(|v| if v > k { k + (1.0 - k) * (1.0 - (-(v - k) / (1.0 - k)).exp()) } else { v });
+    }
+    if x.clip_low > 0.0 {
+        let k = x.clip_low * 0.3;
+        c = c.map(|v| if v < k { k - k * (1.0 - (-(k - v) / k).exp()) } else { v });
+    }
+    c
 }
 
 #[inline]
 fn grade_px(p: &Prepared, c: [f32; 3]) -> [f32; 3] {
     let n = p.n;
     let mut c = c;
+    if let Some(t) = &p.cst {
+        c = t.apply(c);
+    }
     if let Some(b) = &p.builtin {
         c = apply_builtin_lut(b, c);
     }
@@ -352,6 +488,9 @@ fn grade_px(p: &Prepared, c: [f32; 3]) -> [f32; 3] {
         let q2 = i * s + q * co;
         c = [yy + 0.956 * i2 + 0.621 * q2, yy - 0.272 * i2 - 0.647 * q2, yy - 1.106 * i2 + 1.703 * q2];
     }
+    if p.any_log || p.any_zone || p.any_hc || n.x.clip_high > 0.0 || n.x.clip_low > 0.0 {
+        c = extra_px(p, c);
+    }
     if let Some(t) = &p.cy {
         for v in c.iter_mut() {
             *v = tbl(t, *v);
@@ -397,6 +536,29 @@ pub fn window_mask(win: &PowerWindow, x: f32, y: f32, aspect: f32) -> f32 {
             // gradient across rotated y
             1.0 - smoothstep(-soft, soft, ry)
         }
+        WindowShape::Polygon => {
+            // signed distance to the outline (positive outside)
+            let n = win.poly.len();
+            if n < 3 {
+                0.0
+            } else {
+                let (mut d2, mut inside) = (f32::MAX, false);
+                for i in 0..n {
+                    let (a, b) = (win.poly[i], win.poly[(i + 1) % n]);
+                    let (ax, ay, bx, by) = (a[0] * aspect, a[1], b[0] * aspect, b[1]);
+                    let (ex, ey) = (bx - ax, by - ay);
+                    let t = (((rx - ax) * ex + (ry - ay) * ey) / (ex * ex + ey * ey).max(1e-9)).clamp(0.0, 1.0);
+                    let (px, py) = (rx - ax - ex * t, ry - ay - ey * t);
+                    d2 = d2.min(px * px + py * py);
+                    if (ay > ry) != (by > ry) && rx < (bx - ax) * (ry - ay) / (by - ay) + ax {
+                        inside = !inside;
+                    }
+                }
+                let d = d2.sqrt() * if inside { -1.0 } else { 1.0 };
+                let s = (soft * 0.25).max(0.0008);
+                1.0 - smoothstep(-s, s, d)
+            }
+        }
     };
     if win.invert {
         1.0 - m
@@ -423,21 +585,105 @@ pub fn qualifier_mask(q: &Qualifier, c: [f32; 3]) -> f32 {
     }
 }
 
-/// Apply a full grade (serial nodes) to an image in place.
+/// Apply a full grade to an image in place. Nodes run one after the other; parallel and
+/// layer nodes share the input of the node before them.
 /// `highlight` shows the qualifier matte of the node with that index.
 pub fn apply_grade(img: &mut Img, g: &Grade, scale: f32, highlight: Option<usize>) {
     if g.bypass {
         return;
     }
-    for (ni, n) in g.nodes.iter().enumerate() {
-        if !n.enabled || n.is_identity() {
-            continue;
+    let mut i = 0;
+    while i < g.nodes.len() {
+        // one stage: a node plus the parallel / layer nodes joined to it
+        let mut e = i + 1;
+        while e < g.nodes.len() && g.nodes[e].x.mix != NodeMix::Serial {
+            e += 1;
         }
-        let input = if n.window.enabled || n.qualifier.enabled { Some(img.clone()) } else { None };
-        // spatial ops first
-        if n.noise_reduction > 0.0 {
-            let b = blur(img, n.noise_reduction * 2.0 * scale);
-            for (p, q) in img.px.iter_mut().zip(b.px.iter()) {
+        if let Some(h) = highlight.filter(|h| (i..e).contains(h)) {
+            let n = &g.nodes[h];
+            if shows_matte(n) {
+                matte(img, n);
+                return;
+            }
+        }
+        let act: Vec<&GradeNode> = g.nodes[i..e].iter().filter(|n| n.enabled && (n.x.mix == NodeMix::Layer || !n.is_identity())).collect();
+        if act.len() == 1 && act[0].x.mix != NodeMix::Layer {
+            run_node(img, act[0], scale, true);
+        } else if !act.is_empty() {
+            let input = img.clone();
+            for n in act {
+                let mut o = input.clone();
+                let layer = n.x.mix == NodeMix::Layer;
+                run_node(&mut o, n, scale, !layer);
+                if layer {
+                    // lay the graded picture over the result, through its mask
+                    let (w, h) = (o.w, o.h);
+                    let aspect = w as f32 / h as f32;
+                    par_rows(img, |y, row| {
+                        for (x, p) in row.iter_mut().enumerate() {
+                            let k = node_mask(n, x, y, w, h, aspect, &input);
+                            let q = o.px[y * w + x];
+                            for c in 0..3 {
+                                p[c] += (q[c] - p[c]) * k;
+                            }
+                        }
+                    });
+                } else {
+                    let w = o.w;
+                    par_rows(img, |y, row| {
+                        for (x, p) in row.iter_mut().enumerate() {
+                            let (q, a) = (o.px[y * w + x], input.px[y * w + x]);
+                            for c in 0..3 {
+                                p[c] += q[c] - a[c];
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        i = e;
+    }
+}
+
+pub(crate) fn shows_matte(n: &GradeNode) -> bool {
+    n.enabled && n.qualifier.show_matte && (n.qualifier.enabled || n.window.enabled || n.x.ai.active().is_some())
+}
+/// works only in a part of the picture
+pub(crate) fn is_masked(n: &GradeNode) -> bool {
+    n.window.enabled || n.qualifier.enabled || n.key_output_gain != 1.0 || n.x.ai.active().is_some()
+}
+
+#[inline]
+fn node_mask(n: &GradeNode, x: usize, y: usize, w: usize, h: usize, aspect: f32, input: &Img) -> f32 {
+    let o = input.px[y * w + x];
+    let (u, v) = ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+    window_mask(&n.window, u, v, aspect) * qualifier_mask(&n.qualifier, [o[0], o[1], o[2]]) * n.x.ai.active().map_or(1.0, |m| m.at(u, v)) * n.key_output_gain
+}
+
+fn matte(img: &mut Img, n: &GradeNode) {
+    let input = img.clone();
+    let (w, h) = (img.w, img.h);
+    let aspect = w as f32 / h as f32;
+    par_rows(img, |y, row| {
+        for (x, p) in row.iter_mut().enumerate() {
+            let m = node_mask(n, x, y, w, h, aspect, &input);
+            p[0] = m;
+            p[1] = m;
+            p[2] = m;
+        }
+    });
+}
+
+/// all corrections of one node; `masked` = limited by window, qualifier and key output
+fn run_node(img: &mut Img, n: &GradeNode, scale: f32, masked: bool) {
+    let need = masked && is_masked(n);
+    let input = if need { Some(img.clone()) } else { None };
+    if n.noise_reduction > 0.0 {
+        let b = blur(img, n.noise_reduction * 2.0 * scale);
+        let w = img.w;
+        par_rows(img, |y, row| {
+            for (x, p) in row.iter_mut().enumerate() {
+                let q = b.px[y * w + x];
                 for c in 0..3 {
                     let d = p[c] - q[c];
                     // keep edges: only smooth small differences
@@ -445,52 +691,77 @@ pub fn apply_grade(img: &mut Img, g: &Grade, scale: f32, highlight: Option<usize
                     p[c] -= d * k;
                 }
             }
-        }
-        if n.blur > 0.0 {
-            *img = blur(img, n.blur * scale);
-        }
-        if n.sharpen > 0.0 {
-            *img = sharpen(img, n.sharpen, 1.2 * scale);
-        }
-        if n.midtone_detail != 0.0 {
-            let b = blur(img, 8.0 * scale);
-            for (p, q) in img.px.iter_mut().zip(b.px.iter()) {
+        });
+    }
+    if n.blur > 0.0 {
+        *img = blur(img, n.blur * scale);
+    }
+    if n.sharpen > 0.0 {
+        *img = sharpen(img, n.sharpen, 1.2 * scale);
+    }
+    if n.midtone_detail != 0.0 {
+        let b = blur(img, 8.0 * scale);
+        let iw = img.w;
+        par_rows(img, |yy, row| {
+            for (x, p) in row.iter_mut().enumerate() {
+                let q = b.px[yy * iw + x];
                 let y = luma(p);
-                let w = 1.0 - ((y - 0.5) * 2.0).abs();
+                let w = (1.0 - ((y - 0.5) * 2.0).abs()).max(0.0);
                 for c in 0..3 {
                     p[c] += (p[c] - q[c]) * n.midtone_detail / 50.0 * w;
                 }
             }
-        }
-        let prep = prepare(n);
-        let w = img.w;
-        let h = img.h;
-        let aspect = w as f32 / h as f32;
-        let show_matte = highlight == Some(ni) && n.qualifier.show_matte;
-        let inp = input.as_ref();
-        par_rows(img, |y, row| {
-            for (x, p) in row.iter_mut().enumerate() {
-                let src = [p[0], p[1], p[2]];
-                let o = grade_px(&prep, src);
-                let mut m = 1.0;
-                if let Some(inp) = inp {
-                    let orig = inp.px[y * w + x];
-                    m = window_mask(&n.window, (x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32, aspect)
-                        * qualifier_mask(&n.qualifier, [orig[0], orig[1], orig[2]]);
-                    m *= n.key_output_gain;
-                    if show_matte {
-                        p[0] = m;
-                        p[1] = m;
-                        p[2] = m;
-                        continue;
-                    }
-                }
-                for c in 0..3 {
-                    p[c] = src[c] + (o[c] - src[c]) * m;
-                }
-            }
         });
     }
+    let prep = prepare(n);
+    let (w, h) = (img.w, img.h);
+    let aspect = w as f32 / h as f32;
+    let inp = input.as_ref();
+    par_rows(img, |y, row| {
+        for (x, p) in row.iter_mut().enumerate() {
+            let o = grade_px(&prep, [p[0], p[1], p[2]]);
+            match inp {
+                Some(inp) => {
+                    // outside of the mask the picture stays exactly as it came in
+                    let m = node_mask(n, x, y, w, h, aspect, inp);
+                    let a = inp.px[y * w + x];
+                    for c in 0..3 {
+                        p[c] = a[c] + (o[c] - a[c]) * m;
+                    }
+                }
+                None => p[..3].copy_from_slice(&o),
+            }
+        }
+    });
+}
+
+/// the grade as a 3D LUT in .cube format (masks and spatial tools cannot be stored in a LUT)
+pub fn grade_to_cube(g: &Grade, title: &str, size: usize) -> String {
+    let mut img = Img::new(size * size, size);
+    let m = (size - 1) as f32;
+    for b in 0..size {
+        for gr in 0..size {
+            for r in 0..size {
+                img.px[b * size * size + gr * size + r] = [r as f32 / m, gr as f32 / m, b as f32 / m, 1.0];
+            }
+        }
+    }
+    let mut g = g.clone();
+    for n in g.nodes.iter_mut() {
+        if n.window.enabled || n.qualifier.enabled || n.x.ai.enabled {
+            n.enabled = false;
+        }
+        n.blur = 0.0;
+        n.sharpen = 0.0;
+        n.noise_reduction = 0.0;
+        n.midtone_detail = 0.0;
+    }
+    apply_grade(&mut img, &g, 1.0, None);
+    let mut s = format!("TITLE \"{}\"\nLUT_3D_SIZE {size}\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n", title.replace('"', "'"));
+    for p in &img.px {
+        s += &format!("{:.6} {:.6} {:.6}\n", p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0), p[2].clamp(0.0, 1.0));
+    }
+    s
 }
 
 // ------------------------------------------------------------------ scopes
@@ -633,5 +904,108 @@ fn add_graticule(out: &mut [u8], sw: usize, sh: usize, kind: ScopeKind) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn one(g: &Grade, c: [f32; 3]) -> [f32; 3] {
+        let mut i = Img::filled(4, 4, [c[0], c[1], c[2], 1.0]);
+        apply_grade(&mut i, g, 1.0, None);
+        [i.px[5][0], i.px[5][1], i.px[5][2]]
+    }
+    fn near(a: [f32; 3], b: [f32; 3], e: f32) {
+        assert!((0..3).all(|k| (a[k] - b[k]).abs() < e), "{a:?} statt {b:?}");
+    }
+    #[test]
+    fn neutral_nodes_change_nothing() {
+        let mut g = Grade::default();
+        for m in [NodeMix::Serial, NodeMix::Parallel, NodeMix::Serial] {
+            let mut n = GradeNode::new("x");
+            n.x.mix = m;
+            g.nodes.push(n);
+        }
+        near(one(&g, [0.3, 0.5, 0.7]), [0.3, 0.5, 0.7], 1e-6);
+    }
+    #[test]
+    fn parallel_adds_and_layer_covers() {
+        let mk = |r: f32, b: f32, mix| {
+            let mut n = GradeNode::new("n");
+            n.offset.r = r;
+            n.offset.b = b;
+            n.x.mix = mix;
+            n
+        };
+        let g = Grade { nodes: vec![mk(0.1, 0.0, NodeMix::Serial), mk(0.0, 0.2, NodeMix::Parallel)], bypass: false };
+        near(one(&g, [0.3; 3]), [0.4, 0.3, 0.5], 1e-5);
+        let mut top = mk(0.0, 0.2, NodeMix::Layer);
+        let g = Grade { nodes: vec![mk(0.1, 0.0, NodeMix::Serial), top.clone()], bypass: false };
+        near(one(&g, [0.3; 3]), [0.3, 0.3, 0.5], 1e-5);
+        top.key_output_gain = 0.5;
+        let g = Grade { nodes: vec![mk(0.1, 0.0, NodeMix::Serial), top], bypass: false };
+        near(one(&g, [0.3; 3]), [0.35, 0.3, 0.4], 1e-5);
+    }
+    #[test]
+    fn hue_curves_only_touch_their_hue() {
+        let mut n = GradeNode::new("n");
+        // yellow (60 deg) to grey, everything else untouched
+        n.x.hc[1] = vec![[0.05, 0.5], [0.1667, 0.0], [0.28, 0.5], [0.6, 0.5]];
+        let g = Grade { nodes: vec![n], bypass: false };
+        let y = one(&g, [0.8, 0.8, 0.2]);
+        assert!((y[0] - y[2]).abs() < 0.05, "Gelb nicht entsaettigt: {y:?}");
+        near(one(&g, [0.2, 0.3, 0.8]), [0.2, 0.3, 0.8], 0.01);
+        near(one(&g, [0.5; 3]), [0.5; 3], 1e-4);
+        // hue shift: red towards yellow for y > 0.5
+        let mut n = GradeNode::new("n");
+        n.x.hc[0] = vec![[0.0, 0.75]];
+        let r = one(&Grade { nodes: vec![n], bypass: false }, [0.8, 0.2, 0.2]);
+        assert!(r[1] > r[2] + 0.1, "Rot muss zu Gelb wandern: {r:?}");
+    }
+    #[test]
+    fn zones_and_log_wheels_stay_in_their_range() {
+        let mut n = GradeNode::new("n");
+        n.x.zones[0][0] = 2.0;
+        n.x.zones[1][0] = 2.0;
+        let g = Grade { nodes: vec![n], bypass: false };
+        near(one(&g, [0.8; 3]), [0.8; 3], 1e-4);
+        assert!(one(&g, [0.1; 3])[0] > 0.15);
+        let mut n = GradeNode::new("n");
+        n.x.log[2].b = 0.2;
+        let g = Grade { nodes: vec![n], bypass: false };
+        near(one(&g, [0.1; 3]), [0.1; 3], 1e-4);
+        assert!(one(&g, [0.9; 3])[2] > 1.05);
+    }
+    #[test]
+    fn polygon_window() {
+        let w = PowerWindow { enabled: true, shape: WindowShape::Polygon, softness: 0.01, poly: vec![[-0.2, -0.2], [0.2, -0.2], [0.2, 0.2], [-0.2, 0.2]], ..Default::default() };
+        assert!(window_mask(&w, 0.5, 0.5, 1.78) > 0.99);
+        assert!(window_mask(&w, 0.75, 0.5, 1.78) < 0.01);
+    }
+    #[test]
+    fn lut_export_matches_the_grade() {
+        let mut n = GradeNode::new("n");
+        n.gamma.y = 0.1;
+        n.saturation = 1.3;
+        let g = Grade { nodes: vec![n], bypass: false };
+        let l = Lut3d::parse(&grade_to_cube(&g, "Test", 33)).unwrap();
+        for c in [[0.2, 0.4, 0.6], [0.7, 0.5, 0.3], [0.5, 0.5, 0.5]] {
+            near(l.apply(c), one(&g, c), 0.01);
+        }
+    }
+    #[test]
+    fn noise_reduction_respects_the_mask() {
+        let mut n = GradeNode::new("n");
+        n.blur = 10.0;
+        n.window = PowerWindow { enabled: true, w: 0.2, h: 0.2, softness: 0.01, ..Default::default() };
+        let mut i = Img::new(64, 64);
+        for (k, p) in i.px.iter_mut().enumerate() {
+            let v = ((k + k / 64) % 2) as f32;
+            *p = [v, v, v, 1.0];
+        }
+        let before = i.clone();
+        apply_grade(&mut i, &Grade { nodes: vec![n], bypass: false }, 1.0, None);
+        assert_eq!(i.px[0], before.px[0], "ausserhalb des Fensters darf nichts weichgezeichnet werden");
+        assert!((i.px[32 * 64 + 32][0] - 0.5).abs() < 0.2);
     }
 }

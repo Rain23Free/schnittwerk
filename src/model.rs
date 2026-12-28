@@ -21,16 +21,19 @@ pub enum GeneratorKind {
     FourColor,
     Noise,
     Grid,
+    /// adjustment clip: its effects and grade act on everything below
+    Adjustment,
 }
 
 impl GeneratorKind {
-    pub const ALL: [GeneratorKind; 6] = [
+    pub const ALL: [GeneratorKind; 7] = [
         GeneratorKind::SolidColor,
         GeneratorKind::ColorBars,
         GeneratorKind::Gradient,
         GeneratorKind::FourColor,
         GeneratorKind::Noise,
         GeneratorKind::Grid,
+        GeneratorKind::Adjustment,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -40,6 +43,7 @@ impl GeneratorKind {
             GeneratorKind::FourColor => "Vierfarb-Verlauf",
             GeneratorKind::Noise => "Rauschen",
             GeneratorKind::Grid => "Raster",
+            GeneratorKind::Adjustment => "Anpassungsclip",
         }
     }
 }
@@ -365,10 +369,26 @@ pub enum TransitionKind {
     IrisCircle,
     SmoothCut,
     AudioCrossfade,
+    AdditiveDissolve,
+    BlurDissolve,
+    WipeDown,
+    WipeDiagonal,
+    WipeClock,
+    BarnDoor,
+    Blinds,
+    Checker,
+    PushRight,
+    PushUp,
+    PushDown,
+    SlideRight,
+    IrisDiamond,
+    IrisRect,
+    ZoomCross,
+    Spin,
 }
 
 impl TransitionKind {
-    pub const VIDEO: [TransitionKind; 10] = [
+    pub const VIDEO: [TransitionKind; 26] = [
         TransitionKind::CrossDissolve,
         TransitionKind::DipToBlack,
         TransitionKind::DipToWhite,
@@ -379,6 +399,22 @@ impl TransitionKind {
         TransitionKind::SlideLeft,
         TransitionKind::IrisCircle,
         TransitionKind::SmoothCut,
+        TransitionKind::AdditiveDissolve,
+        TransitionKind::BlurDissolve,
+        TransitionKind::WipeDown,
+        TransitionKind::WipeDiagonal,
+        TransitionKind::WipeClock,
+        TransitionKind::BarnDoor,
+        TransitionKind::Blinds,
+        TransitionKind::Checker,
+        TransitionKind::PushRight,
+        TransitionKind::PushUp,
+        TransitionKind::PushDown,
+        TransitionKind::SlideRight,
+        TransitionKind::IrisDiamond,
+        TransitionKind::IrisRect,
+        TransitionKind::ZoomCross,
+        TransitionKind::Spin,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -393,6 +429,22 @@ impl TransitionKind {
             TransitionKind::IrisCircle => "Kreisblende",
             TransitionKind::SmoothCut => "Weicher Schnitt",
             TransitionKind::AudioCrossfade => "Audio-Kreuzblende",
+            TransitionKind::AdditiveDissolve => "Additive Blende",
+            TransitionKind::BlurDissolve => "Unscharfe Blende",
+            TransitionKind::WipeDown => "Wischen nach unten",
+            TransitionKind::WipeDiagonal => "Wischen diagonal",
+            TransitionKind::WipeClock => "Uhrzeiger-Blende",
+            TransitionKind::BarnDoor => "Türen-Blende",
+            TransitionKind::Blinds => "Jalousie",
+            TransitionKind::Checker => "Schachbrett",
+            TransitionKind::PushRight => "Schieben nach rechts",
+            TransitionKind::PushUp => "Schieben nach oben",
+            TransitionKind::PushDown => "Schieben nach unten",
+            TransitionKind::SlideRight => "Hineingleiten von links",
+            TransitionKind::IrisDiamond => "Rautenblende",
+            TransitionKind::IrisRect => "Rechteckblende",
+            TransitionKind::ZoomCross => "Zoom-Blende",
+            TransitionKind::Spin => "Drehblende",
         }
     }
 }
@@ -414,9 +466,21 @@ pub enum CompositeMode {
     Darken,
     Lighten,
     Difference,
+    Subtract,
+    Divide,
+    ColorDodge,
+    ColorBurn,
+    LinearBurn,
+    HardLight,
+    SoftLight,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 impl CompositeMode {
-    pub const ALL: [CompositeMode; 8] = [
+    pub const ALL: [CompositeMode; 20] = [
         CompositeMode::Normal,
         CompositeMode::Add,
         CompositeMode::Multiply,
@@ -425,6 +489,18 @@ impl CompositeMode {
         CompositeMode::Darken,
         CompositeMode::Lighten,
         CompositeMode::Difference,
+        CompositeMode::Subtract,
+        CompositeMode::Divide,
+        CompositeMode::ColorDodge,
+        CompositeMode::ColorBurn,
+        CompositeMode::LinearBurn,
+        CompositeMode::HardLight,
+        CompositeMode::SoftLight,
+        CompositeMode::Exclusion,
+        CompositeMode::Hue,
+        CompositeMode::Saturation,
+        CompositeMode::Color,
+        CompositeMode::Luminosity,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -436,6 +512,18 @@ impl CompositeMode {
             CompositeMode::Darken => "Abdunkeln",
             CompositeMode::Lighten => "Aufhellen",
             CompositeMode::Difference => "Differenz",
+            CompositeMode::Subtract => "Subtrahieren",
+            CompositeMode::Divide => "Dividieren",
+            CompositeMode::ColorDodge => "Farbig abwedeln",
+            CompositeMode::ColorBurn => "Farbig nachbelichten",
+            CompositeMode::LinearBurn => "Linear nachbelichten",
+            CompositeMode::HardLight => "Hartes Licht",
+            CompositeMode::SoftLight => "Weiches Licht",
+            CompositeMode::Exclusion => "Ausschluss",
+            CompositeMode::Hue => "Farbton",
+            CompositeMode::Saturation => "Sättigung",
+            CompositeMode::Color => "Farbe",
+            CompositeMode::Luminosity => "Luminanz",
         }
     }
 }
@@ -491,7 +579,7 @@ impl Transform {
     }
 }
 
-/// Simple clip effects (from the effects library)
+/// Clip effects (from the effects library)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FxKind {
     GaussianBlur,
@@ -506,9 +594,33 @@ pub enum FxKind {
     Sepia,
     Posterize,
     EdgeDetect,
+    ChromaKey,
+    LumaKey,
+    DirectionalBlur,
+    RadialBlur,
+    LensDistortion,
+    ChromaticAberration,
+    Halation,
+    SkinSmooth,
+    Dehaze,
+    TiltShift,
+    Emboss,
+    Kaleidoscope,
+    Waves,
+    Scanlines,
+    Glitch,
+    FilmDamage,
+    CameraShake,
+    Outline,
+    RoundCorners,
+    DropShadow,
+    Flicker,
+    Thermal,
+    /// OpenFX plugin, see Fx::ofx
+    Plugin,
 }
 impl FxKind {
-    pub const ALL: [FxKind; 12] = [
+    pub const ALL: [FxKind; 34] = [
         FxKind::GaussianBlur,
         FxKind::Sharpen,
         FxKind::Vignette,
@@ -521,6 +633,28 @@ impl FxKind {
         FxKind::Sepia,
         FxKind::Posterize,
         FxKind::EdgeDetect,
+        FxKind::ChromaKey,
+        FxKind::LumaKey,
+        FxKind::DirectionalBlur,
+        FxKind::RadialBlur,
+        FxKind::LensDistortion,
+        FxKind::ChromaticAberration,
+        FxKind::Halation,
+        FxKind::SkinSmooth,
+        FxKind::Dehaze,
+        FxKind::TiltShift,
+        FxKind::Emboss,
+        FxKind::Kaleidoscope,
+        FxKind::Waves,
+        FxKind::Scanlines,
+        FxKind::Glitch,
+        FxKind::FilmDamage,
+        FxKind::CameraShake,
+        FxKind::Outline,
+        FxKind::RoundCorners,
+        FxKind::DropShadow,
+        FxKind::Flicker,
+        FxKind::Thermal,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -536,6 +670,29 @@ impl FxKind {
             FxKind::Sepia => "Sepia",
             FxKind::Posterize => "Tontrennung",
             FxKind::EdgeDetect => "Kantenerkennung",
+            FxKind::ChromaKey => "Farbstanze (Greenscreen)",
+            FxKind::LumaKey => "Helligkeitsstanze",
+            FxKind::DirectionalBlur => "Bewegungsunschärfe",
+            FxKind::RadialBlur => "Zoom-Unschärfe",
+            FxKind::LensDistortion => "Objektiv-Verzeichnung",
+            FxKind::ChromaticAberration => "Farbsäume",
+            FxKind::Halation => "Lichthof",
+            FxKind::SkinSmooth => "Haut glätten",
+            FxKind::Dehaze => "Dunst entfernen",
+            FxKind::TiltShift => "Miniatur-Effekt",
+            FxKind::Emboss => "Relief",
+            FxKind::Kaleidoscope => "Kaleidoskop",
+            FxKind::Waves => "Wellen",
+            FxKind::Scanlines => "Fernsehzeilen",
+            FxKind::Glitch => "Bildstörung",
+            FxKind::FilmDamage => "Alter Film",
+            FxKind::CameraShake => "Kamerawackeln",
+            FxKind::Outline => "Rahmen",
+            FxKind::RoundCorners => "Runde Ecken",
+            FxKind::DropShadow => "Schlagschatten",
+            FxKind::Flicker => "Lichtflackern",
+            FxKind::Thermal => "Wärmebild",
+            FxKind::Plugin => "Plugin",
         }
     }
     pub fn default_amount(self) -> f32 {
@@ -552,6 +709,29 @@ impl FxKind {
             FxKind::Sepia => 1.0,
             FxKind::Posterize => 6.0,
             FxKind::EdgeDetect => 1.0,
+            FxKind::ChromaKey => 0.35,
+            FxKind::LumaKey => 0.2,
+            FxKind::DirectionalBlur => 20.0,
+            FxKind::RadialBlur => 0.2,
+            FxKind::LensDistortion => 0.1,
+            FxKind::ChromaticAberration => 0.3,
+            FxKind::Halation => 0.4,
+            FxKind::SkinSmooth => 0.5,
+            FxKind::Dehaze => 0.4,
+            FxKind::TiltShift => 12.0,
+            FxKind::Emboss => 1.0,
+            FxKind::Kaleidoscope => 6.0,
+            FxKind::Waves => 0.2,
+            FxKind::Scanlines => 0.4,
+            FxKind::Glitch => 0.4,
+            FxKind::FilmDamage => 0.5,
+            FxKind::CameraShake => 0.2,
+            FxKind::Outline => 0.01,
+            FxKind::RoundCorners => 0.1,
+            FxKind::DropShadow => 0.6,
+            FxKind::Flicker => 0.3,
+            FxKind::Thermal => 1.0,
+            FxKind::Plugin => 1.0,
         }
     }
     pub fn amount_range(self) -> (f32, f32) {
@@ -559,16 +739,72 @@ impl FxKind {
             FxKind::GaussianBlur => (0.0, 40.0),
             FxKind::Mosaic => (2.0, 128.0),
             FxKind::Posterize => (2.0, 32.0),
+            FxKind::DirectionalBlur => (0.0, 120.0),
+            FxKind::LensDistortion => (-1.0, 1.0),
+            FxKind::TiltShift => (0.0, 40.0),
+            FxKind::Kaleidoscope => (2.0, 16.0),
+            FxKind::Outline => (0.0, 0.1),
+            FxKind::RoundCorners => (0.0, 0.5),
             _ => (0.0, 1.0),
+        }
+    }
+    /// further parameters: (name, from, to, default)
+    pub fn params(self) -> &'static [(&'static str, f32, f32, f32)] {
+        match self {
+            FxKind::Vignette => &[("Größe", 0.1, 1.0, 0.35), ("Weichheit", 0.05, 1.0, 0.65)],
+            FxKind::FilmGrain => &[("Korngröße", 1.0, 6.0, 1.0), ("Farbanteil", 0.0, 1.0, 0.0)],
+            FxKind::Glow => &[("Schwelle", 0.0, 1.0, 0.6), ("Radius", 1.0, 80.0, 12.0)],
+            FxKind::ChromaKey => &[("Farbton (°)", 0.0, 360.0, 120.0), ("Weichheit", 0.01, 0.6, 0.12), ("Farbsaum entfernen", 0.0, 1.0, 0.8), ("Nur Maske zeigen", 0.0, 1.0, 0.0)],
+            FxKind::LumaKey => &[("Weichheit", 0.01, 0.5, 0.1), ("Umkehren", 0.0, 1.0, 0.0)],
+            FxKind::DirectionalBlur => &[("Winkel (°)", -180.0, 180.0, 0.0)],
+            FxKind::RadialBlur => &[("Mitte X", 0.0, 1.0, 0.5), ("Mitte Y", 0.0, 1.0, 0.5)],
+            FxKind::Halation => &[("Schwelle", 0.0, 1.0, 0.65), ("Radius", 1.0, 80.0, 18.0)],
+            FxKind::SkinSmooth => &[("Radius", 1.0, 20.0, 6.0), ("Farbton Haut (°)", 0.0, 60.0, 22.0)],
+            FxKind::TiltShift => &[("Lage der Schärfe", 0.0, 1.0, 0.5), ("Höhe der Schärfe", 0.02, 1.0, 0.25)],
+            FxKind::Kaleidoscope => &[("Drehung (°)", -180.0, 180.0, 0.0)],
+            FxKind::Waves => &[("Wellenlänge", 0.02, 1.0, 0.15), ("Tempo", 0.0, 5.0, 1.0)],
+            FxKind::Scanlines => &[("Zeilenabstand", 2.0, 12.0, 3.0)],
+            FxKind::CameraShake => &[("Tempo", 0.1, 5.0, 1.0)],
+            FxKind::Outline => &[("Rot", 0.0, 1.0, 1.0), ("Grün", 0.0, 1.0, 1.0), ("Blau", 0.0, 1.0, 1.0)],
+            FxKind::DropShadow => &[("Abstand", 0.0, 0.2, 0.02), ("Winkel (°)", -180.0, 180.0, -45.0), ("Weichheit", 0.0, 60.0, 14.0)],
+            FxKind::Flicker => &[("Tempo", 0.1, 5.0, 1.0)],
+            _ => &[],
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fx {
     pub kind: FxKind,
     pub amount: f32,
     pub enabled: bool,
+    /// values of `FxKind::params` (missing ones use the default)
+    #[serde(default)]
+    pub p: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ofx: Option<Box<crate::ofx::OfxFx>>,
+}
+impl Fx {
+    pub fn new(kind: FxKind) -> Self {
+        Fx { kind, amount: kind.default_amount(), enabled: true, p: kind.params().iter().map(|d| d.3).collect(), ofx: None }
+    }
+    pub fn plugin(p: &crate::ofx::PluginInfo) -> Self {
+        Fx { ofx: Some(Box::new(crate::ofx::OfxFx { file: p.file.clone(), id: p.id.clone(), label: p.label.clone(), vals: Default::default() })), ..Fx::new(FxKind::Plugin) }
+    }
+    pub fn name(&self) -> String {
+        self.ofx.as_ref().map_or_else(|| self.kind.name().to_string(), |o| o.label.clone())
+    }
+    pub fn get(&self, i: usize) -> f32 {
+        self.p.get(i).copied().unwrap_or_else(|| self.kind.params().get(i).map(|d| d.3).unwrap_or(0.0))
+    }
+    pub fn set(&mut self, i: usize, v: f32) {
+        while self.p.len() < self.kind.params().len() {
+            self.p.push(self.kind.params()[self.p.len()].3);
+        }
+        if let Some(x) = self.p.get_mut(i) {
+            *x = v;
+        }
+    }
 }
 
 /// Title text settings
@@ -583,6 +819,8 @@ pub struct TitleSettings {
     pub pos_y: f32,
     pub bold: bool,
     pub tracking: f32,
+    #[serde(default)]
+    pub x: TitleStyle,
 }
 impl Default for TitleSettings {
     fn default() -> Self {
@@ -596,8 +834,50 @@ impl Default for TitleSettings {
             pos_y: 0.0,
             bold: false,
             tracking: 0.0,
+            x: TitleStyle::default(),
         }
     }
+}
+
+/// font, outline, shadow and animation of a title
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TitleStyle {
+    /// font family, empty = Segoe UI
+    pub font: String,
+    /// 0 left, 1 centre, 2 right
+    pub align: u8,
+    pub line_spacing: f32,
+    /// outline width as a fraction of the text size
+    pub outline: f32,
+    pub outline_color: [u8; 4],
+    pub shadow: f32,
+    pub shadow_blur: f32,
+    pub shadow_color: [u8; 4],
+    /// index into TitleStyle::ANIM
+    pub anim_in: u8,
+    pub anim_out: u8,
+    pub anim_frames: i64,
+}
+impl Default for TitleStyle {
+    fn default() -> Self {
+        TitleStyle {
+            font: String::new(),
+            align: 1,
+            line_spacing: 1.0,
+            outline: 0.0,
+            outline_color: [0, 0, 0, 255],
+            shadow: 0.0,
+            shadow_blur: 0.1,
+            shadow_color: [0, 0, 0, 200],
+            anim_in: 0,
+            anim_out: 0,
+            anim_frames: 15,
+        }
+    }
+}
+impl TitleStyle {
+    pub const ANIM: [&'static str; 8] = ["Keine", "Einblenden", "Von unten", "Von links", "Von rechts", "Aufziehen", "Schreibmaschine", "Unscharf"];
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -643,6 +923,7 @@ pub enum WindowShape {
     Circle,
     Linear,
     Rectangle,
+    Polygon,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -659,6 +940,9 @@ pub struct PowerWindow {
     /// tracking data: (frame relative to clip start, dx, dy)
     #[serde(default)]
     pub track: Vec<[f32; 3]>,
+    /// polygon points relative to the centre (fractions of width/height)
+    #[serde(default)]
+    pub poly: Vec<[f32; 2]>,
 }
 impl Default for PowerWindow {
     fn default() -> Self {
@@ -673,6 +957,7 @@ impl Default for PowerWindow {
             softness: 0.15,
             invert: false,
             track: vec![],
+            poly: vec![],
         }
     }
 }
@@ -741,6 +1026,135 @@ pub struct GradeNode {
     pub mixer: [[f32; 3]; 3],
     pub mixer_enabled: bool,
     pub key_output_gain: f32,
+    #[serde(default)]
+    pub x: NodeExt,
+}
+
+/// how a node is connected to the one before it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeMix {
+    /// works on the result of the nodes before it
+    #[default]
+    Serial,
+    /// same input as the previous node, the changes are added up
+    Parallel,
+    /// same input as the previous node, laid over it (with its mask)
+    Layer,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NodeExt {
+    pub mix: NodeMix,
+    /// hue vs hue/sat/lum, lum vs sat, sat vs sat, sat vs lum: points (x, y), y 0.5 = unchanged; empty = off
+    pub hc: [Vec<[f32; 2]>; 6],
+    /// log wheels: shadows, midtones, highlights
+    pub log: [Wheel; 3],
+    pub log_low: f32,
+    pub log_high: f32,
+    /// zones (black, dark, shadow, light, highlight, specular): exposure in stops, saturation
+    pub zones: [[f32; 2]; 6],
+    pub cst: Cst,
+    /// soft clip of the highlights / shadows
+    pub clip_high: f32,
+    pub clip_low: f32,
+    /// mask found by the computer (person, clicked object)
+    pub ai: AiMask,
+}
+
+/// mask pictures computed in advance, one per picture of the source
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AiMask {
+    pub enabled: bool,
+    /// file in the mask folder (see ai_mask.rs), empty = not computed yet
+    pub file: String,
+    pub invert: bool,
+    /// moves the edge outwards (+) or inwards (-), -1..1
+    pub grow: f32,
+    /// softness of the edge 0..1
+    pub soft: f32,
+    /// 0 = people, 1 = the clicked thing
+    pub kind: u8,
+    pub points: Vec<AiPoint>,
+    /// medium the mask was made for
+    pub of: Id,
+    /// the mask of the picture being rendered, filled in by the renderer
+    #[serde(skip)]
+    pub live: LiveMask,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AiPoint {
+    /// picture of the source
+    pub frame: i64,
+    pub x: f32,
+    pub y: f32,
+    /// belongs to it, or explicitly does not
+    pub add: bool,
+}
+impl AiMask {
+    pub fn active(&self) -> Option<&MaskPic> {
+        self.live.0.as_deref().filter(|_| self.enabled)
+    }
+}
+#[derive(Debug)]
+pub struct MaskPic {
+    pub w: usize,
+    pub h: usize,
+    pub v: Vec<f32>,
+}
+impl MaskPic {
+    /// value at a position 0..1, smoothly between the points
+    pub fn at(&self, x: f32, y: f32) -> f32 {
+        let (u, v) = (x * self.w as f32 - 0.5, y * self.h as f32 - 0.5);
+        let (x0, y0) = (u.floor(), v.floor());
+        let (fx, fy) = (u - x0, v - y0);
+        let g = |x: f32, y: f32| self.v[y.clamp(0.0, self.h as f32 - 1.0) as usize * self.w + x.clamp(0.0, self.w as f32 - 1.0) as usize];
+        let a = g(x0, y0) + (g(x0 + 1.0, y0) - g(x0, y0)) * fx;
+        let b = g(x0, y0 + 1.0) + (g(x0 + 1.0, y0 + 1.0) - g(x0, y0 + 1.0)) * fx;
+        a + (b - a) * fy
+    }
+}
+/// only a helper of the renderer: never compared, never saved
+#[derive(Clone, Debug, Default)]
+pub struct LiveMask(pub Option<std::sync::Arc<MaskPic>>);
+impl PartialEq for LiveMask {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Default for NodeExt {
+    fn default() -> Self {
+        NodeExt {
+            mix: NodeMix::Serial,
+            hc: Default::default(),
+            log: [Wheel::zero(), Wheel::zero(), Wheel::zero()],
+            log_low: 0.333,
+            log_high: 0.55,
+            zones: [[0.0, 1.0]; 6],
+            cst: Cst::default(),
+            clip_high: 0.0,
+            clip_low: 0.0,
+            ai: AiMask::default(),
+        }
+    }
+}
+impl NodeExt {
+    pub const HC: [&'static str; 6] = ["Farbton → Farbton", "Farbton → Sättigung", "Farbton → Luminanz", "Luminanz → Sättigung", "Sättigung → Sättigung", "Sättigung → Luminanz"];
+    pub const ZONES: [&'static str; 6] = ["Schwarz", "Dunkel", "Schatten", "Licht", "Lichter", "Spitzen"];
+}
+
+/// colour space transform (index into color::GAMUTS / color::CURVES)
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Cst {
+    pub enabled: bool,
+    pub gamut_in: u8,
+    pub curve_in: u8,
+    pub gamut_out: u8,
+    pub curve_out: u8,
+    /// compress highlights into the output range
+    pub tonemap: bool,
 }
 
 pub fn default_curve() -> Vec<[f32; 2]> {
@@ -780,10 +1194,12 @@ impl GradeNode {
             mixer: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             mixer_enabled: false,
             key_output_gain: 1.0,
+            x: NodeExt::default(),
         }
     }
     pub fn is_identity(&self) -> bool {
         let mut d = GradeNode::new(&self.label);
+        d.x.mix = self.x.mix;
         d.enabled = self.enabled;
         *self == d || !self.enabled
     }
@@ -799,6 +1215,66 @@ impl Default for Grade {
         Grade { nodes: vec![GradeNode::new("01")], bypass: false }
     }
 }
+/// blend two nodes (grade keyframes)
+fn lerp_node(a: &GradeNode, b: &GradeNode, t: f32) -> GradeNode {
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    let w = |x: &Wheel, y: &Wheel| Wheel { r: l(x.r, y.r), g: l(x.g, y.g), b: l(x.b, y.b), y: l(x.y, y.y) };
+    let cv = |x: &Vec<[f32; 2]>, y: &Vec<[f32; 2]>| -> Vec<[f32; 2]> {
+        if x.len() == y.len() {
+            x.iter().zip(y).map(|(p, q)| [l(p[0], q[0]), l(p[1], q[1])]).collect()
+        } else if t < 1.0 {
+            x.clone()
+        } else {
+            y.clone()
+        }
+    };
+    let mut o = if t < 1.0 { a.clone() } else { b.clone() };
+    o.lift = w(&a.lift, &b.lift);
+    o.gamma = w(&a.gamma, &b.gamma);
+    o.gain = w(&a.gain, &b.gain);
+    o.offset = w(&a.offset, &b.offset);
+    macro_rules! f { ($($n:ident),*) => { $( o.$n = l(a.$n, b.$n); )* } }
+    f!(contrast, pivot, saturation, hue, temperature, tint, lum_mix, shadows, highlights, midtone_detail, color_boost, blur, sharpen, noise_reduction, key_output_gain);
+    o.curve_y = cv(&a.curve_y, &b.curve_y);
+    o.curve_r = cv(&a.curve_r, &b.curve_r);
+    o.curve_g = cv(&a.curve_g, &b.curve_g);
+    o.curve_b = cv(&a.curve_b, &b.curve_b);
+    for r in 0..3 {
+        for c in 0..3 {
+            o.mixer[r][c] = l(a.mixer[r][c], b.mixer[r][c]);
+        }
+        o.x.log[r] = w(&a.x.log[r], &b.x.log[r]);
+    }
+    for i in 0..6 {
+        o.x.hc[i] = cv(&a.x.hc[i], &b.x.hc[i]);
+        o.x.zones[i] = [l(a.x.zones[i][0], b.x.zones[i][0]), l(a.x.zones[i][1], b.x.zones[i][1])];
+    }
+    let (p, q) = (&a.window, &b.window);
+    o.window.cx = l(p.cx, q.cx);
+    o.window.cy = l(p.cy, q.cy);
+    o.window.w = l(p.w, q.w);
+    o.window.h = l(p.h, q.h);
+    o.window.angle = l(p.angle, q.angle);
+    o.window.softness = l(p.softness, q.softness);
+    o.window.poly = cv(&p.poly, &q.poly);
+    let (p, q) = (&a.qualifier, &b.qualifier);
+    o.qualifier.hue_center = l(p.hue_center, q.hue_center);
+    o.qualifier.hue_width = l(p.hue_width, q.hue_width);
+    o.qualifier.sat_low = l(p.sat_low, q.sat_low);
+    o.qualifier.sat_high = l(p.sat_high, q.sat_high);
+    o.qualifier.lum_low = l(p.lum_low, q.lum_low);
+    o.qualifier.lum_high = l(p.lum_high, q.lum_high);
+    o.qualifier.softness = l(p.softness, q.softness);
+    o
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GradeKey {
+    /// frame relative to the clip start
+    pub frame: i64,
+    pub grade: Grade,
+}
+
 impl Grade {
     pub fn is_identity(&self) -> bool {
         self.bypass || self.nodes.iter().all(|n| n.is_identity())
@@ -821,9 +1297,19 @@ pub enum CompNodeKind {
     Rectangle,
     Glow,
     Brightness,
+    /// any effect of the effects library
+    Effect,
+    /// another item of the media pool
+    Media,
+    /// plane turned in space
+    Plane3D,
+    Noise,
+    Particles,
+    /// bodies, lights and a camera
+    Scene3D,
 }
 impl CompNodeKind {
-    pub const ADDABLE: [CompNodeKind; 10] = [
+    pub const ADDABLE: [CompNodeKind; 16] = [
         CompNodeKind::Transform,
         CompNodeKind::Blur,
         CompNodeKind::ColorCorrect,
@@ -834,6 +1320,12 @@ impl CompNodeKind {
         CompNodeKind::Merge,
         CompNodeKind::Ellipse,
         CompNodeKind::Rectangle,
+        CompNodeKind::Effect,
+        CompNodeKind::Media,
+        CompNodeKind::Plane3D,
+        CompNodeKind::Scene3D,
+        CompNodeKind::Noise,
+        CompNodeKind::Particles,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -849,6 +1341,12 @@ impl CompNodeKind {
             CompNodeKind::Rectangle => "Rechteck-Maske",
             CompNodeKind::Glow => "Leuchten",
             CompNodeKind::Brightness => "Helligkeit/Kontrast",
+            CompNodeKind::Effect => "Effekt",
+            CompNodeKind::Media => "Weiteres Medium",
+            CompNodeKind::Plane3D => "Bild im Raum drehen",
+            CompNodeKind::Noise => "Wolken (Rauschen)",
+            CompNodeKind::Particles => "Partikel",
+            CompNodeKind::Scene3D => "3D-Szene",
         }
     }
     pub fn short(self) -> &'static str {
@@ -865,6 +1363,12 @@ impl CompNodeKind {
             CompNodeKind::Rectangle => "Rect",
             CompNodeKind::Glow => "Glow",
             CompNodeKind::Brightness => "BC",
+            CompNodeKind::Effect => "FX",
+            CompNodeKind::Media => "Med",
+            CompNodeKind::Plane3D => "3D",
+            CompNodeKind::Noise => "Wol",
+            CompNodeKind::Particles => "Part",
+            CompNodeKind::Scene3D => "Szene",
         }
     }
     /// number of image inputs (the last one of Merge is foreground, masks are optional third)
@@ -872,7 +1376,7 @@ impl CompNodeKind {
         match self {
             CompNodeKind::MediaIn | CompNodeKind::Background | CompNodeKind::Ellipse | CompNodeKind::Rectangle => 0,
             CompNodeKind::Merge => 3,
-            CompNodeKind::Text => 0,
+            CompNodeKind::Text | CompNodeKind::Media | CompNodeKind::Noise | CompNodeKind::Particles => 0,
             _ => 2, // image + effect mask
         }
     }
@@ -880,6 +1384,7 @@ impl CompNodeKind {
         match self {
             CompNodeKind::Merge => &["Hintergrund", "Vordergrund", "Maske"],
             CompNodeKind::MediaOut => &["Bild", ""],
+            CompNodeKind::Scene3D => &["Hintergrund", "Bild auf Körpern"],
             k if k.inputs() == 2 => &["Bild", "Maske"],
             _ => &[],
         }
@@ -908,6 +1413,22 @@ pub struct CompNode {
     pub p_invert: bool,
     pub p_w: f32,
     pub p_h: f32,
+    #[serde(default)]
+    pub fx: Option<Fx>,
+    #[serde(default)]
+    pub media: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Box<crate::scene3d::Scene>>,
+    /// keyframes (parameter number, frame relative to the clip, value)
+    #[serde(default)]
+    pub keys: Vec<CompKey>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CompKey {
+    pub param: u8,
+    pub frame: i64,
+    pub value: f32,
 }
 
 impl CompNode {
@@ -932,6 +1453,10 @@ impl CompNode {
             p_invert: false,
             p_w: 0.5,
             p_h: 0.5,
+            fx: None,
+            media: None,
+            scene: (kind == CompNodeKind::Scene3D).then(Default::default),
+            keys: vec![],
         };
         match kind {
             CompNodeKind::Blur => n.p_amount = 5.0,
@@ -949,9 +1474,60 @@ impl CompNode {
                 n.p_amount = 0.0;
                 n.p_size = 1.0;
             }
+            CompNodeKind::Effect => n.fx = Some(Fx::new(FxKind::GaussianBlur)),
+            CompNodeKind::Noise => {
+                n.p_size = 4.0;
+                n.p_amount = 0.5;
+            }
+            CompNodeKind::Particles => {
+                n.p_size = 0.012;
+                n.p_amount = 120.0;
+                n.p_angle = 90.0;
+                n.p_blend = 0.4;
+                n.p_y = -0.4;
+            }
             CompNodeKind::MediaIn => n.name = "MediaIn1".into(),
             CompNodeKind::MediaOut => n.name = "MediaOut1".into(),
             _ => {}
+        }
+        n
+    }
+}
+
+impl CompNode {
+    /// number, value access for the animatable parameters
+    pub fn pv(&mut self, i: u8) -> &mut f32 {
+        match i {
+            0 => &mut self.p_size,
+            1 => &mut self.p_x,
+            2 => &mut self.p_y,
+            3 => &mut self.p_angle,
+            4 => &mut self.p_amount,
+            5 => &mut self.p_soft,
+            6 => &mut self.p_blend,
+            7 => &mut self.p_w,
+            _ => &mut self.p_h,
+        }
+    }
+    /// copy of the node with its keyframes applied
+    pub fn at(&self, rel: f64) -> CompNode {
+        let mut n = self.clone();
+        for p in 0..9u8 {
+            let mut ks: Vec<&CompKey> = self.keys.iter().filter(|k| k.param == p).collect();
+            if ks.is_empty() {
+                continue;
+            }
+            ks.sort_by_key(|k| k.frame);
+            let v = if rel <= ks[0].frame as f64 {
+                ks[0].value
+            } else if let Some(w) = ks.windows(2).find(|w| rel < w[1].frame as f64) {
+                let t = ((rel - w[0].frame as f64) / (w[1].frame - w[0].frame).max(1) as f64) as f32;
+                let t = t * t * (3.0 - 2.0 * t);
+                w[0].value + (w[1].value - w[0].value) * t
+            } else {
+                ks[ks.len() - 1].value
+            };
+            *n.pv(p) = v;
         }
         n
     }
@@ -1041,6 +1617,10 @@ pub enum KeyParam {
     CropTop,
     CropBottom,
     Volume,
+    /// playback speed (speed ramps)
+    Speed,
+    /// strength of effect number n
+    Fx(u8),
 }
 impl KeyParam {
     pub const ALL: [KeyParam; 11] = [
@@ -1069,6 +1649,8 @@ impl KeyParam {
             KeyParam::CropTop => "Beschneiden oben",
             KeyParam::CropBottom => "Beschneiden unten",
             KeyParam::Volume => "Lautstärke",
+            KeyParam::Speed => "Tempo",
+            KeyParam::Fx(_) => "Effektstärke",
         }
     }
 }
@@ -1101,6 +1683,8 @@ impl Clip {
             KeyParam::CropTop => t.crop_top,
             KeyParam::CropBottom => t.crop_bottom,
             KeyParam::Volume => self.volume_db,
+            KeyParam::Speed => self.speed as f32,
+            KeyParam::Fx(i) => self.fx.get(i as usize).map(|f| f.amount).unwrap_or(0.0),
         }
     }
     pub fn set_base_value(&mut self, p: KeyParam, v: f32) {
@@ -1117,6 +1701,12 @@ impl Clip {
             KeyParam::CropTop => t.crop_top = v,
             KeyParam::CropBottom => t.crop_bottom = v,
             KeyParam::Volume => self.volume_db = v,
+            KeyParam::Speed => self.speed = v.max(0.0) as f64,
+            KeyParam::Fx(i) => {
+                if let Some(f) = self.fx.get_mut(i as usize) {
+                    f.amount = v;
+                }
+            }
         }
     }
     pub fn is_animated(&self, p: KeyParam) -> bool {
@@ -1199,6 +1789,77 @@ impl Clip {
         for k in self.keys.iter_mut() {
             k.frame -= d;
         }
+        for k in self.ext.grade_keys.iter_mut() {
+            k.frame -= d;
+        }
+        for k in self.comp.nodes.iter_mut().flat_map(|n| n.keys.iter_mut()) {
+            k.frame -= d;
+        }
+    }
+    /// replace the whole grade (also removes grade keyframes)
+    pub fn set_grade(&mut self, g: Grade) {
+        self.grade = g;
+        self.ext.grade_keys.clear();
+    }
+    /// grade at an absolute frame, keyframes applied
+    pub fn grade_at(&self, frame: i64) -> Grade {
+        let ks = &self.ext.grade_keys;
+        if ks.is_empty() {
+            return self.grade.clone();
+        }
+        let rel = frame - self.start;
+        let mut v: Vec<&GradeKey> = ks.iter().collect();
+        v.sort_by_key(|k| k.frame);
+        let (a, b, t) = if rel <= v[0].frame {
+            (v[0], v[0], 0.0)
+        } else if let Some(w) = v.windows(2).find(|w| rel < w[1].frame) {
+            (w[0], w[1], (rel - w[0].frame) as f32 / (w[1].frame - w[0].frame).max(1) as f32)
+        } else {
+            (v[v.len() - 1], v[v.len() - 1], 0.0)
+        };
+        let mut g = self.grade.clone();
+        for (i, n) in g.nodes.iter_mut().enumerate() {
+            if let (Some(p), Some(q)) = (a.grade.nodes.get(i), b.grade.nodes.get(i)) {
+                let on = n.enabled;
+                *n = lerp_node(p, q, t);
+                n.enabled = on;
+            }
+        }
+        g
+    }
+    /// source seconds that pass between the clip start and `rel` timeline frames
+    pub fn src_offset(&self, rel: f64, fps: f64) -> f64 {
+        if !self.is_animated(KeyParam::Speed) {
+            return rel / fps * self.speed;
+        }
+        let ks = self.keys_of(KeyParam::Speed);
+        // integral of the speed curve from the first keyframe to x
+        let int = |x: f64| -> f64 {
+            let (f0, v0) = (ks[0].frame as f64, ks[0].value as f64);
+            if x <= f0 {
+                return (x - f0) * v0;
+            }
+            let mut acc = 0.0;
+            for w in ks.windows(2) {
+                let (a, b) = (w[0].frame as f64, w[1].frame as f64);
+                let (va, vb) = (w[0].value as f64, w[1].value as f64);
+                let span = (b - a).max(1e-9);
+                let t = ((x - a) / span).clamp(0.0, 1.0);
+                acc += if w[0].hold {
+                    va * t * span
+                } else if w[0].ease || w[1].ease {
+                    (va * t + (vb - va) * (t * t * t - t * t * t * t / 2.0)) * span
+                } else {
+                    (va * t + (vb - va) * t * t / 2.0) * span
+                };
+                if x <= b {
+                    return acc;
+                }
+            }
+            let l = ks[ks.len() - 1];
+            acc + (x - l.frame as f64) * l.value as f64
+        };
+        (int(rel) - int(0.0)) / fps
     }
     pub fn end(&self) -> i64 {
         self.start + self.duration
@@ -1208,16 +1869,16 @@ impl Clip {
         if self.freeze {
             return self.source_in;
         }
-        let rel = (frame - self.start) as f64 / fps * self.speed;
+        let rel = self.src_offset((frame - self.start) as f64, fps);
         if self.reverse {
-            let len = self.duration as f64 / fps * self.speed;
+            let len = self.source_len(fps);
             self.source_in + (len - rel - 1.0 / fps).max(0.0)
         } else {
             self.source_in + rel
         }
     }
     pub fn source_len(&self, fps: f64) -> f64 {
-        self.duration as f64 / fps * self.speed
+        self.src_offset(self.duration as f64, fps)
     }
 }
 
@@ -1239,6 +1900,8 @@ pub struct Timeline {
     pub subtitles: Vec<Subtitle>,
     #[serde(default)]
     pub sub_style: SubStyle,
+    #[serde(default)]
+    pub ext: TimelineExt,
     /// output blanking: aspect ratio of the visible picture (0 = off)
     #[serde(default)]
     pub blanking: f32,
@@ -1426,9 +2089,24 @@ pub enum RenderFormat {
     WavAudio,
     Mp3Audio,
     Gif,
+    MovProRes422,
+    MovProResLt,
+    MovProResProxy,
+    MovProRes4444,
+    MovDnxhrHqx,
+    Mp4H265Ten,
+    MkvAv1,
+    WebmVp9,
+    FlacAudio,
+    AacAudio,
 }
 impl RenderFormat {
-    pub const ALL: [RenderFormat; 10] = [
+    /// formats with enough steps for HDR
+    pub fn can_hdr(self) -> bool {
+        use RenderFormat::*;
+        matches!(self, Mp4H265Ten | MkvAv1 | MovProRes | MovProRes422 | MovProResLt | MovProResProxy | MovProRes4444 | MovDnxhrHqx)
+    }
+    pub const ALL: [RenderFormat; 20] = [
         RenderFormat::Mp4H264,
         RenderFormat::Mp4H265,
         RenderFormat::MovProRes,
@@ -1439,6 +2117,16 @@ impl RenderFormat {
         RenderFormat::WavAudio,
         RenderFormat::Mp3Audio,
         RenderFormat::Gif,
+        RenderFormat::MovProRes422,
+        RenderFormat::MovProResLt,
+        RenderFormat::MovProResProxy,
+        RenderFormat::MovProRes4444,
+        RenderFormat::MovDnxhrHqx,
+        RenderFormat::Mp4H265Ten,
+        RenderFormat::MkvAv1,
+        RenderFormat::WebmVp9,
+        RenderFormat::FlacAudio,
+        RenderFormat::AacAudio,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -1452,6 +2140,16 @@ impl RenderFormat {
             RenderFormat::WavAudio => "Nur Audio – WAV",
             RenderFormat::Mp3Audio => "Nur Audio – MP3",
             RenderFormat::Gif => "Animiertes GIF",
+            RenderFormat::MovProRes422 => "QuickTime – ProRes 422",
+            RenderFormat::MovProResLt => "QuickTime – ProRes 422 LT",
+            RenderFormat::MovProResProxy => "QuickTime – ProRes 422 Proxy",
+            RenderFormat::MovProRes4444 => "QuickTime – ProRes 4444 (mit Transparenz)",
+            RenderFormat::MovDnxhrHqx => "QuickTime – DNxHR HQX (10 Bit)",
+            RenderFormat::Mp4H265Ten => "MP4 – H.265 (10 Bit)",
+            RenderFormat::MkvAv1 => "Matroska – AV1 (10 Bit)",
+            RenderFormat::WebmVp9 => "WebM – VP9",
+            RenderFormat::FlacAudio => "Nur Audio – FLAC",
+            RenderFormat::AacAudio => "Nur Audio – AAC",
         }
     }
     pub fn ext(self) -> &'static str {
@@ -1464,10 +2162,20 @@ impl RenderFormat {
             RenderFormat::WavAudio => "wav",
             RenderFormat::Mp3Audio => "mp3",
             RenderFormat::Gif => "gif",
+            RenderFormat::MovProRes422 => "mov",
+            RenderFormat::MovProResLt => "mov",
+            RenderFormat::MovProResProxy => "mov",
+            RenderFormat::MovProRes4444 => "mov",
+            RenderFormat::MovDnxhrHqx => "mov",
+            RenderFormat::Mp4H265Ten => "mp4",
+            RenderFormat::MkvAv1 => "mkv",
+            RenderFormat::WebmVp9 => "webm",
+            RenderFormat::FlacAudio => "flac",
+            RenderFormat::AacAudio => "m4a",
         }
     }
     pub fn has_video(self) -> bool {
-        !matches!(self, RenderFormat::WavAudio | RenderFormat::Mp3Audio)
+        !matches!(self, RenderFormat::WavAudio | RenderFormat::Mp3Audio | RenderFormat::FlacAudio | RenderFormat::AacAudio)
     }
     pub fn has_audio(self) -> bool {
         !matches!(self, RenderFormat::PngSequence | RenderFormat::TiffSequence | RenderFormat::Gif)
@@ -1509,6 +2217,12 @@ pub struct RenderSettings {
     /// explicit frame range (used for "individual clips" jobs)
     #[serde(default)]
     pub range: Option<(i64, i64)>,
+    /// use the graphics card's encoder (NVENC) for H.264 / H.265 / AV1
+    #[serde(default)]
+    pub hardware: bool,
+    /// write timeline markers as chapters
+    #[serde(default)]
+    pub chapters: bool,
 }
 
 impl Default for RenderSettings {
@@ -1537,6 +2251,8 @@ impl Default for RenderSettings {
             loudness_target: 0.0,
             individual_clips: false,
             range: None,
+            hardware: false,
+            chapters: false,
         }
     }
 }
@@ -1589,6 +2305,19 @@ pub struct ProjectSettings {
     pub default_transition_frames: i64,
     pub start_timecode: String,
     pub mismatch: String,
+    /// brightest point of an HDR timeline in nits
+    #[serde(default = "thousand")]
+    pub hdr_nits: u32,
+}
+fn thousand() -> u32 {
+    1000
+}
+pub const TL_SPACES: [&str; 3] = ["Rec.709 Gamma 2.4", "HDR: Rec.2020 PQ (HDR10)", "HDR: Rec.2020 HLG"];
+impl ProjectSettings {
+    /// 0 = ordinary, 1 = PQ, 2 = HLG
+    pub fn hdr(&self) -> u8 {
+        TL_SPACES.iter().position(|s| *s == self.timeline_colorspace).unwrap_or(0) as u8
+    }
 }
 
 impl Default for ProjectSettings {
@@ -1608,6 +2337,7 @@ impl Default for ProjectSettings {
             default_still_secs: 5.0,
             default_transition_frames: 25,
             start_timecode: "01:00:00:00".into(),
+            hdr_nits: 1000,
             mismatch: "Bildfüllend, an Ränder einpassen".into(),
         }
     }
@@ -1678,6 +2408,7 @@ impl Project {
             subtitles: vec![],
             blanking: 0.0,
             sub_style: SubStyle::default(),
+            ext: TimelineExt::default(),
         });
         id
     }
@@ -1834,6 +2565,34 @@ pub struct MediaExt {
     /// photo album the still belongs to (Foto page)
     pub album: String,
     pub subclip_of: Option<Id>,
+    /// input colour space: index into color::INPUTS (0 = as is)
+    pub input_cs: u8,
+    /// 0 = from the file, 1 = BT.601, 2 = BT.709, 3 = BT.2020
+    pub matrix: u8,
+    pub full_range: bool,
+    /// sensor data (DNG): how it is developed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<RawDev>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RawDev {
+    /// stops
+    pub exposure: f32,
+    /// colour temperature of the light, 0 = as the camera was set
+    pub kelvin: f32,
+    /// -100 (magenta light) to 100 (green light)
+    pub tint: f32,
+    /// rebuild bright parts in which one colour is already full
+    pub recover: bool,
+    /// leave the wide log picture for grading by hand
+    pub log: bool,
+}
+impl Default for RawDev {
+    fn default() -> Self {
+        RawDev { exposure: 0.0, kelvin: 0.0, tint: 0.0, recover: true, log: false }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1847,6 +2606,14 @@ pub struct ClipExt {
     pub version: String,
     /// "Conform-Zwang": clip keeps its media when relinking/reconforming
     pub conform_lock: bool,
+    /// animated grade
+    pub grade_keys: Vec<GradeKey>,
+    /// colour group (ProjectExt::groups)
+    pub group: Option<Id>,
+    /// in-between frames: 0 nearest, 1 blend, 2 motion estimation
+    pub retime: u8,
+    /// speed changes also change the pitch (tape effect)
+    pub tape_pitch: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1860,6 +2627,87 @@ pub struct TrackExt {
     pub group: Option<u8>,
     /// not routed to the master bus
     pub unrouted: bool,
+    pub fx: AudioFx,
+}
+
+/// one band of the parametric equalizer
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct EqBand {
+    pub on: bool,
+    pub freq: f32,
+    pub db: f32,
+    pub q: f32,
+}
+
+/// channel strip: filters, gate, de-esser, limiter, reverb, delay, ducking
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AudioFx {
+    /// low cut / high cut in Hz, 0 = off
+    pub low_cut: f32,
+    pub high_cut: f32,
+    pub bands: [EqBand; 4],
+    pub gate: bool,
+    pub gate_db: f32,
+    pub deess: bool,
+    pub deess_db: f32,
+    pub limiter: bool,
+    pub ceiling_db: f32,
+    pub reverb: f32,
+    pub reverb_size: f32,
+    pub delay: f32,
+    pub delay_ms: f32,
+    /// lower this track while another one (index) is speaking
+    pub duck_by: Option<usize>,
+    pub duck_db: f32,
+    /// effects of other makers, in this order after the built-in ones
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub vst: Vec<crate::vst::VstCfg>,
+}
+impl Default for AudioFx {
+    fn default() -> Self {
+        let b = |freq| EqBand { on: false, freq, db: 0.0, q: 1.0 };
+        AudioFx {
+            low_cut: 0.0,
+            high_cut: 0.0,
+            bands: [b(120.0), b(500.0), b(2500.0), b(8000.0)],
+            gate: false,
+            gate_db: -45.0,
+            deess: false,
+            deess_db: -30.0,
+            limiter: false,
+            ceiling_db: -1.0,
+            reverb: 0.0,
+            reverb_size: 0.5,
+            delay: 0.0,
+            delay_ms: 300.0,
+            duck_by: None,
+            duck_db: -12.0,
+            vst: vec![],
+        }
+    }
+}
+impl AudioFx {
+    pub fn is_off(&self) -> bool {
+        self.vst.is_empty() && self.low_cut <= 0.0 && self.high_cut <= 0.0 && !self.bands.iter().any(|b| b.on) && !self.gate && !self.deess && !self.limiter && self.reverb <= 0.0 && self.delay <= 0.0 && self.duck_by.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimelineExt {
+    /// grade of the finished timeline picture
+    pub grade: Grade,
+    pub master_fx: AudioFx,
+}
+
+/// colour group: its grades run before / after the grades of the clips in it
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GradeGroup {
+    pub id: Id,
+    pub name: String,
+    pub pre: Grade,
+    pub post: Grade,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1881,6 +2729,7 @@ pub struct ProjectExt {
     pub batch_fade_frames: i64,
     pub batch_fade_mode: u8,
     pub albums: Vec<String>,
+    pub groups: Vec<GradeGroup>,
 }
 
 impl SmartBin {

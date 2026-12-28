@@ -71,7 +71,7 @@ impl App {
                 // the playhead frame if it is on the clip, otherwise the middle of the clip
                 let f = if ph >= c.start && ph < c.end() { ph } else { c.start + c.duration / 2 };
                 let r = Renderer::new(&project, w, h, RenderOpts { only_clip: Some(id), ..Default::default() });
-                let mut src = ExportSources { decoders: Default::default(), images: Default::default(), w, h };
+                let mut src = ExportSources::new(w, h);
                 let img = r.render(&tl, f, &mut src);
                 let (m, d) = stats(&img);
                 out.push((id, m, d));

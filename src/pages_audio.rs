@@ -22,7 +22,7 @@ impl App {
     pub fn quick_export(&mut self, preset: usize, loud: bool) {
         let (n, f, w, h, q) = PRESETS[preset.clamp(1, PRESETS.len() - 1)];
         let name = self.tl().name.clone();
-        let Some(path) = rfd::FileDialog::new().set_title("Schnell ausgeben – Datei speichern").add_filter(f.name(), &[f.ext()]).set_file_name(format!("{name}.{}", f.ext())).save_file() else {
+        let Some(path) = crate::dlg::file().set_title("Schnell ausgeben – Datei speichern").add_filter(f.name(), &[f.ext()]).set_file_name(format!("{name}.{}", f.ext())).save_file() else {
             self.notify("Schnell ausgeben abgebrochen");
             return;
         };
@@ -103,7 +103,7 @@ impl App {
         egui::TopBottomPanel::top("audio_meters").exact_height(86.0).frame(egui::Frame::new().fill(BG1).inner_margin(4)).show_inside(ui, |ui| {
             let (meters, master, loud) = {
                 let s = self.engine.shared.lock().unwrap();
-                (s.mixer.meters.clone(), s.mixer.master_meter, s.mixer.loudness())
+                (s.mixer.meters.clone(), s.mixer.master_meter, s.mixer.loud.clone())
             };
             ui.horizontal(|ui| {
                 let n = self.tl().audio.len();
@@ -124,12 +124,11 @@ impl App {
                 ui.separator();
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Lautheit").size(11.0).color(TXT_DIM));
-                    ui.label(RichText::new(format!("{:.1} LUFS (ca.)", loud)).size(16.0).color(TXT));
+                    ui.label(RichText::new(format!("{:.1} LUFS", loud.integrated())).size(16.0).color(TXT)).on_hover_text(format!("Gesamt seit „Zurücksetzen“ (EBU R128)\nMomentan (400 ms): {:.1} LUFS\nKurzzeit (3 s): {:.1} LUFS", loud.momentary(), loud.short_term()));
                     ui.label(RichText::new(format!("Spitze {:.1} dBFS", crate::audio::gain_to_db(master[0].max(master[1])).max(-60.0))).size(11.0).color(TXT_DIM));
                     if ui.small_button("Zurücksetzen").clicked() {
                         let mut s = self.engine.shared.lock().unwrap();
-                        s.mixer.loudness_acc = 0.0;
-                        s.mixer.loudness_n = 0.0;
+                        s.mixer.loud.reset();
                     }
                 });
                 ui.separator();
@@ -207,7 +206,7 @@ impl App {
                     egui::Frame::new().fill(if sel { BG3 } else { BG2 }).corner_radius(3.0).inner_margin(4).show(ui, |ui| {
                         ui.set_width(if compact { 56.0 } else { 86.0 });
                         ui.vertical(|ui| {
-                            let tl = self.tlm();
+                            let tl = self.project.timeline_mut().unwrap();
                             let t = &mut tl.audio[i];
                             ui.label(RichText::new(format!("A{} {}", i + 1, if compact { "" } else { &t.name })).size(10.5));
                             if !compact {
@@ -228,6 +227,12 @@ impl App {
                                         changed |= knob(ui, "Ratio", &mut t.dynamics.ratio, 1.0, 20.0, 3.0, ":1");
                                     });
                                     changed |= knob(ui, "Make-up", &mut t.dynamics.makeup_db, 0.0, 24.0, 0.0, " dB");
+                                }
+                            }
+                            if !compact {
+                                let on = !t.ext.fx.is_off();
+                                if ui.button(RichText::new(if on { "● Kanalzug" } else { "Kanalzug" }).size(10.0).color(if on { ACCENT } else { TXT })).on_hover_text("Klangregelung, Rauschtor, Zischlaute, Begrenzer, Absenken, Hall und Echo").clicked() {
+                                    self.x.strip = if self.x.strip == Some(i) { None } else { Some(i) };
                                 }
                             }
                             changed |= knob(ui, "Pan", &mut t.pan, -1.0, 1.0, 0.0, "");
@@ -255,6 +260,10 @@ impl App {
                         if !compact {
                             ui.add_space(4.0);
                             ui.label(RichText::new("Summe").size(9.5).color(TXT_DIM));
+                            let on = !self.tl().ext.master_fx.is_off();
+                            if ui.button(RichText::new(if on { "● Kanalzug" } else { "Kanalzug" }).size(10.0).color(if on { ACCENT } else { TXT })).on_hover_text("Effekte und Lautheit der Summe").clicked() {
+                                self.queue.push(Action::MasterStrip);
+                            }
                         }
                         let tl = self.tlm();
                         changed |= fader(ui, egui::Id::new("masterfader"), &mut tl.master_db, fader_h + if compact { 36.0 } else { 40.0 }, (master[0], master[1]));
@@ -344,7 +353,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut r.location).desired_width(180.0));
                     if ui.button("Durchsuchen").clicked() {
-                        if let Some(d) = rfd::FileDialog::new().set_directory(&r.location).pick_folder() {
+                        if let Some(d) = crate::dlg::file().set_directory(&r.location).pick_folder() {
                             r.location = d.to_string_lossy().to_string();
                         }
                     }
@@ -412,8 +421,14 @@ impl App {
                             ui.end_row();
                         }
                     });
-                    if matches!(r.format, RenderFormat::MovProRes | RenderFormat::MovDnxhr | RenderFormat::PngSequence | RenderFormat::TiffSequence) {
+                    if matches!(r.format, RenderFormat::MovProRes | RenderFormat::MovProRes422 | RenderFormat::MovProResLt | RenderFormat::MovProResProxy | RenderFormat::MovProRes4444 | RenderFormat::MovDnxhr | RenderFormat::MovDnxhrHqx | RenderFormat::PngSequence | RenderFormat::TiffSequence | RenderFormat::Gif) {
                         ui.label(RichText::new("Dieser Codec hat feste Qualität (Bitrate wird ignoriert).").size(11.0).color(TXT_DIM));
+                    }
+                    if matches!(r.format, RenderFormat::Mp4H264 | RenderFormat::MkvH264 | RenderFormat::Mp4H265 | RenderFormat::Mp4H265Ten | RenderFormat::MkvAv1) {
+                        ui.checkbox(&mut r.hardware, "Mit der Grafikkarte kodieren (NVIDIA)").on_hover_text("Meist schneller, bei gleicher Größe etwas weniger fein. Ohne passende Karte rechnet automatisch der Prozessor");
+                    }
+                    if r.format == RenderFormat::MovProRes4444 {
+                        ui.label(RichText::new("Leere Stellen der Timeline bleiben durchsichtig.").size(11.0).color(TXT_DIM));
                     }
                 }
                 1 => {
@@ -421,7 +436,10 @@ impl App {
                     egui::Grid::new("raud").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                         ui.label("Codec");
                         ui.label(match r.format {
-                            RenderFormat::MovProRes | RenderFormat::MovDnxhr | RenderFormat::WavAudio => "Linear PCM 24 Bit",
+                            f if f.ext() == "mov" || f == RenderFormat::WavAudio => "Linear PCM 24 Bit",
+                            RenderFormat::FlacAudio => "FLAC (verlustfrei)",
+                            RenderFormat::WebmVp9 => "Opus",
+                            f if !f.has_audio() => "kein Ton in diesem Format",
                             RenderFormat::Mp3Audio => "MP3",
                             _ => "AAC",
                         });
@@ -460,6 +478,8 @@ impl App {
                     section(ui, "Untertitel");
                     ui.checkbox(&mut r.burn_subtitles, "Untertitel ins Bild einbrennen");
                     ui.checkbox(&mut r.export_srt, "Untertitel als SRT-Datei neben dem Video speichern");
+                    section(ui, "Kapitel");
+                    ui.add_enabled(matches!(r.format.ext(), "mp4" | "mov" | "mkv" | "m4a"), egui::Checkbox::new(&mut r.chapters, "Marker der Timeline als Kapitel in die Datei schreiben")).on_disabled_hover_text("Dieses Format kennt keine Kapitel");
                     section(ui, "Einblendungen (Daten)");
                     ui.checkbox(&mut r.burn_timecode, "Timecode einblenden");
                     ui.checkbox(&mut r.burn_clipname, "Clipname einblenden");
@@ -608,7 +628,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 if ui.small_button("Ordner öffnen").clicked() {
                                     if let Some(d) = std::path::Path::new(&j.output).parent() {
-                                        let _ = std::process::Command::new("explorer").arg(d).spawn();
+                                        let _ = !crate::dlg::headless() && std::process::Command::new("explorer").arg(d).spawn().is_ok();
                                     }
                                 }
                                 if !j.output.contains('%') && ui.small_button("Datei importieren").clicked() {

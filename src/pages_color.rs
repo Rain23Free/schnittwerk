@@ -7,15 +7,31 @@ use crate::timeline_ui::TlCfg;
 use crate::widgets::*;
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui};
 
-const PALETTES: [&str; 9] = ["Farbräder", "Primär-Balken", "Kurven", "Qualifier", "Fenster", "Weichz./Schärfe", "Rauschminderung", "RGB-Mixer", "Größe"];
+/// name and number (fixed, used by `palette_ui`) in the order of the tabs
+const PALETTES: [(&str, usize); 14] = [
+    ("Farbräder", 0),
+    ("Balken", 1),
+    ("Log-Räder", 10),
+    ("Zonen", 11),
+    ("Kurven", 2),
+    ("Farbton-Kurven", 9),
+    ("Qualifier", 3),
+    ("Fenster", 4),
+    ("Weichz./Schärfe", 5),
+    ("Rauschminderung", 6),
+    ("RGB-Mixer", 7),
+    ("Farbraum", 12),
+    ("KI-Maske", 13),
+    ("Größe", 8),
+];
 
 impl App {
     pub fn page_color(&mut self, ui: &mut Ui) {
         let total_h = ui.available_height();
         self.bottom_split(ui, "color_palettes", 0.36, 260.0, BG1, |this, ui| {
-            ui.horizontal(|ui| {
-                for (i, p) in PALETTES.iter().enumerate() {
-                    if ui.selectable_label(this.color.palette == i, RichText::new(*p).size(11.5)).clicked() {
+            ui.horizontal_wrapped(|ui| {
+                for (p, i) in PALETTES {
+                    if ui.selectable_label(this.color.palette == i, RichText::new(p).size(11.5)).clicked() {
                         this.color.palette = i;
                     }
                 }
@@ -65,7 +81,7 @@ impl App {
                     if ui.selectable_label(byp, "⊘ Umgehen").on_hover_text("Ohne Farbkorrektur zeigen (Umschalt+D)").clicked() {
                         self.queue.push(Action::BypassGrades);
                     }
-                    let hl = self.color_clip().and_then(|c| self.tl().clip(c)).and_then(|c| c.grade.nodes.get(self.color.node)).map(|n| n.qualifier.show_matte).unwrap_or(false);
+                    let hl = self.color_clip().and_then(|_| self.grade_ref()).and_then(|g| g.nodes.get(self.color.node)).map(|n| n.qualifier.show_matte).unwrap_or(false);
                     if ui.selectable_label(hl, "◩ Matte").on_hover_text("Qualifier-Matte anzeigen (Umschalt+H)").clicked() {
                         self.queue.push(Action::ToggleMatte);
                     }
@@ -137,7 +153,7 @@ impl App {
                         ui.separator();
                         if ui.button("Grade zurücksetzen").clicked() {
                             if let Some(c) = self.tlm().clip_mut(cid) {
-                                c.grade = Grade::default();
+                                c.set_grade(Grade::default());
                             }
                             self.label("Grade zurücksetzen");
                             ui.close();
@@ -149,7 +165,7 @@ impl App {
                         if ui.button("Grade einfügen").clicked() {
                             if let Some(g) = self.grade_clipboard.clone() {
                                 if let Some(c) = self.tlm().clip_mut(cid) {
-                                    c.grade = g;
+                                    c.set_grade(g);
                                 }
                                 self.label("Grade einfügen");
                             }
@@ -159,7 +175,7 @@ impl App {
                             if let Some(g) = self.tl().clip(cid).map(|c| c.grade.clone()) {
                                 for t in self.tlm().video.iter_mut() {
                                     for c in t.clips.iter_mut() {
-                                        c.grade = g.clone();
+                                        c.set_grade(g.clone());
                                     }
                                 }
                                 self.label("Grade übertragen");
@@ -206,7 +222,7 @@ impl App {
                     if r.double_clicked() {
                         if let Some(cid) = self.color_clip() {
                             if let Some(c) = self.tlm().clip_mut(cid) {
-                                c.grade = s.grade.clone();
+                                c.set_grade(s.grade.clone());
                             }
                             self.label("Grade aus Galerie");
                             self.notify(format!("Grade „{}“ angewendet", s.name));
@@ -217,7 +233,7 @@ impl App {
                         if ui.button("Grade anwenden").clicked() {
                             if let Some(cid) = self.color_clip() {
                                 if let Some(c) = self.tlm().clip_mut(cid) {
-                                    c.grade = s.grade.clone();
+                                    c.set_grade(s.grade.clone());
                                 }
                                 self.label("Grade aus Galerie");
                             }
@@ -226,7 +242,7 @@ impl App {
                         if ui.button("Auf ausgewählte Clips anwenden").clicked() {
                             for id in self.sel.clone() {
                                 if let Some(c) = self.tlm().clip_mut(id) {
-                                    c.grade = s.grade.clone();
+                                    c.set_grade(s.grade.clone());
                                 }
                             }
                             self.label("Grade aus Galerie");
@@ -295,16 +311,23 @@ impl App {
 
     fn grade_nodes(&mut self, ui: &mut Ui) {
         panel_title(ui, "Nodes");
-        let Some(cid) = self.color_clip() else {
-            ui.label(RichText::new("Kein Clip am Playhead").color(TXT_DIM));
+        self.grade_target_bar(ui);
+        let Some(grade) = self.grade_ref().cloned() else {
+            ui.label(RichText::new(self.grade_missing()).color(TXT_DIM));
             return;
         };
-        ui.horizontal(|ui| {
-            if ui.button("＋ Seriell").on_hover_text("Alt+S").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("+ Seriell").on_hover_text("Alt+S").clicked() {
                 self.queue.push(Action::AddSerialNode);
             }
-            if ui.button("＋ Davor").on_hover_text("Umschalt+S").clicked() {
+            if ui.button("+ Davor").on_hover_text("Umschalt+S").clicked() {
                 self.queue.push(Action::AddNodeBefore);
+            }
+            if ui.button("+ Parallel").on_hover_text("Alt+P – bekommt dasselbe Bild wie der Node daneben, beide Änderungen werden addiert").clicked() {
+                self.queue.push(Action::AddParallelNode);
+            }
+            if ui.button("+ Ebene").on_hover_text("Alt+E – bekommt dasselbe Bild wie der Node daneben und liegt mit seiner Maske darüber").clicked() {
+                self.queue.push(Action::AddLayerNode);
             }
             if ui.button("🗑").on_hover_text("Node löschen").clicked() {
                 self.queue.push(Action::DeleteGradeNode);
@@ -313,7 +336,6 @@ impl App {
                 self.queue.push(Action::ResetGradeNode);
             }
         });
-        let grade = self.tl().clip(cid).map(|c| c.grade.clone()).unwrap_or_default();
         if self.color.node >= grade.nodes.len() {
             self.color.node = grade.nodes.len().saturating_sub(1);
         }
@@ -327,23 +349,54 @@ impl App {
             gx += 24.0;
         }
         let n = grade.nodes.len();
-        let nw = 74.0;
-        let nh = 54.0;
-        let gap = 26.0;
+        let (nw, nh, gap) = (74.0f32, 54.0f32, 26.0f32);
+        // one stage = a serial node and the parallel/layer nodes next to it (drawn below each other)
+        let mut stages: Vec<Vec<usize>> = vec![];
+        for (i, nd) in grade.nodes.iter().enumerate() {
+            match stages.last_mut() {
+                Some(s) if nd.x.mix != NodeMix::Serial => s.push(i),
+                _ => stages.push(vec![i]),
+            }
+        }
         let per_row = (((rect.width() - 60.0) / (nw + gap)) as usize).max(1);
-        let pos_of = |i: usize| {
-            let row = i / per_row;
-            let col = i % per_row;
-            pos2(rect.left() + 34.0 + col as f32 * (nw + gap), rect.top() + 30.0 + row as f32 * (nh + 34.0))
-        };
+        let mut pos = vec![pos2(0.0, 0.0); n];
+        let (mut y, mut col, mut deep) = (rect.top() + 30.0, 0, 1);
+        for s in &stages {
+            if col == per_row {
+                y += deep as f32 * (nh + 14.0) + 20.0;
+                (col, deep) = (0, 1);
+            }
+            for (k, i) in s.iter().enumerate() {
+                pos[*i] = pos2(rect.left() + 34.0 + col as f32 * (nw + gap), y + k as f32 * (nh + 14.0));
+            }
+            deep = deep.max(s.len());
+            col += 1;
+        }
         // source / output dots
         let src = pos2(rect.left() + 14.0, rect.top() + 30.0 + nh / 2.0);
         p.circle_filled(src, 6.0, Color32::from_rgb(110, 200, 120));
+        let line = Stroke::new(1.5, Color32::from_gray(150));
         let mut prev = src;
+        for s in &stages {
+            let join = pos2(pos[s[0]].x + nw + gap * 0.5, pos[s[0]].y + nh / 2.0);
+            for i in s {
+                let r = Rect::from_min_size(pos[*i], vec2(nw, nh));
+                p.line_segment([prev, r.left_center()], line);
+                if s.len() > 1 {
+                    p.line_segment([r.right_center(), join], line);
+                }
+            }
+            if s.len() > 1 {
+                let add = s[1..].iter().all(|i| grade.nodes[*i].x.mix == NodeMix::Parallel);
+                p.circle_filled(join, 7.0, Color32::from_rgb(70, 90, 120));
+                p.text(join, Align2::CENTER_CENTER, if add { "+" } else { "≡" }, FontId::proportional(11.0), Color32::WHITE);
+                prev = join;
+            } else {
+                prev = Rect::from_min_size(pos[s[0]], vec2(nw, nh)).right_center();
+            }
+        }
         for i in 0..n {
-            let tl = pos_of(i);
-            let r = Rect::from_min_size(tl, vec2(nw, nh));
-            p.line_segment([prev, r.left_center()], Stroke::new(1.5, Color32::from_gray(150)));
+            let r = Rect::from_min_size(pos[i], vec2(nw, nh));
             let node = &grade.nodes[i];
             let on = self.color.node == i;
             p.rect_filled(r, 4.0, if node.enabled { Color32::from_rgb(56, 56, 62) } else { Color32::from_rgb(40, 34, 34) });
@@ -383,11 +436,26 @@ impl App {
                 self.color.node = i;
                 self.mi(ui, Action::AddSerialNode);
                 self.mi(ui, Action::AddNodeBefore);
+                self.mi(ui, Action::AddParallelNode);
+                self.mi(ui, Action::AddLayerNode);
+                if i > 0 {
+                    ui.menu_button("Verbindung zum Node davor", |ui| {
+                        for (m, t) in [(NodeMix::Serial, "Nacheinander (seriell)"), (NodeMix::Parallel, "Nebeneinander, Änderungen addieren"), (NodeMix::Layer, "Nebeneinander, als Ebene darüber")] {
+                            if ui.selectable_label(grade.nodes[i].x.mix == m, t).clicked() {
+                                if let Some(n) = self.grade_mut().and_then(|g| g.nodes.get_mut(i)) {
+                                    n.x.mix = m;
+                                }
+                                self.label("Node-Verbindung");
+                                ui.close();
+                            }
+                        }
+                    });
+                }
                 self.mi(ui, Action::ToggleGradeNode);
                 self.mi(ui, Action::ResetGradeNode);
                 self.mi(ui, Action::DeleteGradeNode);
                 if ui.button("Beschriften …").clicked() {
-                    self.dialog = Some(Dialog::Rename { what: RenameTarget::GradeNode(cid, i), text: grade.nodes[i].label.clone() });
+                    self.dialog = Some(Dialog::Rename { what: RenameTarget::GradeNode(0, i), text: grade.nodes[i].label.clone() });
                     ui.close();
                 }
                 ui.menu_button("LUT", |ui| {
@@ -407,7 +475,6 @@ impl App {
                     }
                 });
             });
-            prev = r.right_center();
         }
         let out = pos2(rect.right() - 14.0, prev.y);
         p.line_segment([prev, out], Stroke::new(1.5, Color32::from_gray(150)));
@@ -416,10 +483,11 @@ impl App {
     }
 
     fn palette_ui(&mut self, ui: &mut Ui) {
-        let Some(cid) = self.color_clip() else {
-            ui.label(RichText::new("Kein Videoclip am Playhead – Playhead auf einen Clip setzen.").color(TXT_DIM));
+        let Some(mut grade) = self.grade_ref().cloned() else {
+            ui.label(RichText::new(self.grade_missing()).color(TXT_DIM));
             return;
         };
+        let cid = self.color_clip().unwrap_or(0);
         let ni = self.color.node;
         let palette = self.color.palette;
         let curve_ch = self.color.curve_ch;
@@ -428,10 +496,9 @@ impl App {
         let mut label = "Farbkorrektur";
         let pw = self.project.settings.width as f32;
         {
-            let Some(c) = self.tlm().clip_mut(cid) else { return };
-            let n_nodes = c.grade.nodes.len();
-            let Some(node) = c.grade.nodes.get_mut(ni.min(n_nodes - 1)) else { return };
-            ui.label(RichText::new(format!("Node {} „{}“", ni + 1, node.label)).size(11.0).color(TXT_DIM));
+            let n_nodes = grade.nodes.len();
+            let Some(node) = grade.nodes.get_mut(ni.min(n_nodes.saturating_sub(1))) else { return };
+            ui.label(RichText::new(format!("{} · Node {} „{}“", self.color.target.name(), ni + 1, node.label)).size(11.0).color(TXT_DIM));
             match palette {
                 0 | 1 => {
                     label = "Primärkorrektur";
@@ -482,6 +549,14 @@ impl App {
                         node.window = keep.window;
                         node.qualifier = keep.qualifier;
                         node.lut = keep.lut;
+                        node.enabled = keep.enabled;
+                        node.x = keep.x;
+                        node.mixer = keep.mixer;
+                        node.mixer_enabled = keep.mixer_enabled;
+                        node.blur = keep.blur;
+                        node.sharpen = keep.sharpen;
+                        node.noise_reduction = keep.noise_reduction;
+                        node.key_output_gain = keep.key_output_gain;
                         changed = true;
                     }
                 }
@@ -550,6 +625,10 @@ impl App {
                         ui.end_row();
                     });
                     ui.horizontal(|ui| {
+                        let on = self.color.pick == crate::grade_ui::Pick::Qualifier;
+                        if ui.selectable_label(on, "🖉 Farbe im Viewer anklicken").clicked() {
+                            self.color.pick = if on { crate::grade_ui::Pick::None } else { crate::grade_ui::Pick::Qualifier };
+                        }
                         ui.label("Schnellwahl:");
                         for (n, h, w) in [("Haut", 25.0, 40.0), ("Himmel", 210.0, 50.0), ("Grün", 110.0, 60.0), ("Rot", 0.0, 40.0)] {
                             if ui.small_button(n).clicked() {
@@ -566,8 +645,11 @@ impl App {
                     let w = &mut node.window;
                     changed |= ui.checkbox(&mut w.enabled, "Fenster aktiv").changed();
                     ui.horizontal(|ui| {
-                        for (s, n) in [(WindowShape::Circle, "◯ Kreis"), (WindowShape::Rectangle, "▭ Rechteck"), (WindowShape::Linear, "▬ Linear")] {
+                        for (s, n) in [(WindowShape::Circle, "◯ Kreis"), (WindowShape::Rectangle, "▭ Rechteck"), (WindowShape::Linear, "▬ Linear"), (WindowShape::Polygon, "⬠ Gezeichnet")] {
                             if ui.selectable_label(w.shape == s, n).clicked() {
+                                if s == WindowShape::Polygon && w.poly.len() < 3 {
+                                    w.poly = (0..6).map(|k| (k as f32 / 6.0 * std::f32::consts::TAU).sin_cos()).map(|(a, b)| [a * 0.16, -b * 0.26]).collect();
+                                }
                                 w.shape = s;
                                 w.enabled = true;
                                 changed = true;
@@ -587,7 +669,7 @@ impl App {
                         changed |= ui.checkbox(&mut w.invert, "").changed();
                         ui.end_row();
                     });
-                    ui.label(RichText::new("Den Mittelpunkt kann man im Viewer ziehen. Typisch: Kreis + Umkehren + Gain senken = Vignette.").size(11.0).color(TXT_DIM));
+                    ui.label(RichText::new("Mitte, Größe und die Punkte einer gezeichneten Maske lassen sich im Viewer ziehen. Typisch: Kreis + Umkehren + Gain senken = Vignette.").size(11.0).color(TXT_DIM));
                 }
                 5 => {
                     label = "Weichzeichner";
@@ -629,8 +711,33 @@ impl App {
                         }
                     });
                 }
+                9 => {
+                    label = "Farbton-Kurven";
+                    changed |= self.hue_palette(ui, node, &format!("{cid}{ni}"));
+                }
+                10 => {
+                    label = "Log-Räder";
+                    let h: f32 = ui.ctx().data(|d| d.get_temp(egui::Id::new("palette_h"))).unwrap_or(300.0);
+                    changed |= crate::grade_ui::log_palette(ui, node, (h - 165.0).clamp(70.0, 150.0));
+                }
+                11 => {
+                    label = "Zonen";
+                    changed |= crate::grade_ui::zones_palette(ui, node);
+                }
+                13 => {
+                    label = "KI-Maske";
+                    changed |= self.ai_palette(ui, node);
+                }
+                12 => {
+                    label = "Farbraum";
+                    changed |= crate::grade_ui::cst_palette(ui, node);
+                }
                 _ => {
                     label = "Größe";
+                    let Some(c) = self.tlm().clip_mut(cid) else {
+                        ui.label(RichText::new("Kein Videoclip am Playhead").color(TXT_DIM));
+                        return;
+                    };
                     let t = &mut c.transform;
                     egui::Grid::new("sizing").num_columns(2).show(ui, |ui| {
                         ui.label("Zoom");
@@ -662,6 +769,11 @@ impl App {
         }
         self.color.curve_ch = new_curve_ch;
         if changed {
+            if palette != 8 {
+                if let Some(g) = self.grade_mut() {
+                    *g = grade;
+                }
+            }
             self.label(label);
         }
     }
@@ -684,6 +796,12 @@ impl App {
                     (CompNodeKind::Glow, Action::CompAddGlow),
                     (CompNodeKind::Ellipse, Action::CompAddEllipse),
                     (CompNodeKind::Rectangle, Action::CompAddRect),
+                    (CompNodeKind::Media, Action::CompAddMedia),
+                    (CompNodeKind::Effect, Action::CompAddEffect),
+                    (CompNodeKind::Plane3D, Action::CompAddPlane3D),
+                    (CompNodeKind::Scene3D, Action::CompAddScene3D),
+                    (CompNodeKind::Noise, Action::CompAddNoise),
+                    (CompNodeKind::Particles, Action::CompAddParticles),
                 ] {
                     if ui.button(RichText::new(k.short()).size(11.0)).on_hover_text(k.name()).clicked() {
                         this.queue.push(a);
@@ -771,7 +889,17 @@ impl App {
         if self.tex_keys.get("fx_view") != Some(&key) {
             let rd = Renderer::new(&self.project, w, h, RenderOpts::default());
             let mut src = ViewerSources { svc: &self.frames, max_w: w, max_h: h, owner_salt: 0, all_ready: true, use_proxy: self.prefs.use_proxies };
-            let layer = rd.clip_layer(&tl, &clip, frame, &mut src);
+            // an adjustment clip works on the picture below it
+            let below = if self.project.media(clip.media).and_then(|m| m.generator) == Some(GeneratorKind::Adjustment) {
+                let mut t2 = tl.clone();
+                if let Some((_, ti, _)) = t2.find_clip(cid) {
+                    t2.video.truncate(ti);
+                }
+                rd.render(&t2, frame, &mut src)
+            } else {
+                crate::imgops::Img::new(w, h)
+            };
+            let layer = rd.clip_layer(&tl, &clip, frame, &mut src, &below);
             let ready = src.all_ready;
             let mut canvas = crate::imgops::Img::filled(w, h, [0.0, 0.0, 0.0, 1.0]);
             // checkerboard for transparency
@@ -1007,125 +1135,182 @@ impl App {
             return;
         };
         let mut changed = false;
+        let (fps, psize) = (self.fps(), (self.project.settings.width as f64, self.project.settings.height as f64));
+        let ph = self.tl().playhead;
+        let pool: Vec<(Id, String)> = self.project.media.iter().filter(|m| m.has_video).map(|m| (m.id, m.name.clone())).collect();
         let Some(c) = self.tlm().clip_mut(cid) else { return };
+        let clen = c.duration;
+        let rel = (ph - c.start).clamp(0, (c.duration - 1).max(0));
         let Some(n) = c.comp.nodes.iter_mut().find(|x| x.id == sel) else { return };
         ui.label(RichText::new(format!("{} ({})", n.name, n.kind.name())).strong());
         changed |= ui.checkbox(&mut n.enabled, "Aktiv").changed();
         ui.separator();
-        egui::Grid::new("compinsp").num_columns(2).show(ui, |ui| match n.kind {
-            CompNodeKind::MediaIn => {
-                ui.label("Quelle");
-                ui.label("Bild des Timeline-Clips");
-                ui.end_row();
-            }
-            CompNodeKind::MediaOut => {
-                ui.label("Ziel");
-                ui.label("Ergebnis zurück in die Timeline");
-                ui.end_row();
-            }
-            CompNodeKind::Transform | CompNodeKind::Merge => {
-                ui.label("Größe");
-                changed |= ui.add(egui::Slider::new(&mut n.p_size, 0.05..=5.0)).changed();
-                ui.end_row();
-                ui.label("Mitte X");
-                changed |= ui.add(egui::Slider::new(&mut n.p_x, -1.0..=1.0)).changed();
-                ui.end_row();
-                ui.label("Mitte Y");
-                changed |= ui.add(egui::Slider::new(&mut n.p_y, -1.0..=1.0)).changed();
-                ui.end_row();
-                ui.label("Winkel");
-                changed |= ui.add(egui::Slider::new(&mut n.p_angle, -360.0..=360.0)).changed();
-                ui.end_row();
-                if n.kind == CompNodeKind::Merge {
-                    ui.label("Mischung");
-                    changed |= ui.add(egui::Slider::new(&mut n.p_blend, 0.0..=1.0)).changed();
-                    ui.end_row();
-                } else {
-                    ui.label("Spiegeln");
-                    changed |= ui.checkbox(&mut n.p_invert, "").changed();
+        // (label, parameter number of CompNode::pv, from, to)
+        type P = (&'static str, u8, f32, f32);
+        let list: &[P] = match n.kind {
+            CompNodeKind::Transform => &[("Größe", 0, 0.05, 5.0), ("Mitte X", 1, -1.0, 1.0), ("Mitte Y", 2, -1.0, 1.0), ("Winkel", 3, -360.0, 360.0)],
+            CompNodeKind::Merge => &[("Größe", 0, 0.05, 5.0), ("Mitte X", 1, -1.0, 1.0), ("Mitte Y", 2, -1.0, 1.0), ("Winkel", 3, -360.0, 360.0), ("Mischung", 6, 0.0, 1.0)],
+            CompNodeKind::Blur => &[("Radius", 4, 0.0, 60.0)],
+            CompNodeKind::Glow => &[("Stärke", 4, 0.0, 1.0)],
+            CompNodeKind::ColorCorrect => &[("Sättigung", 4, 0.0, 2.0), ("Gain", 0, 0.0, 2.5), ("Farbton", 3, -180.0, 180.0)],
+            CompNodeKind::Brightness => &[("Helligkeit", 4, -1.0, 1.0), ("Kontrast", 0, 0.0, 3.0)],
+            CompNodeKind::Text => &[("Größe", 0, 0.01, 0.5), ("Mitte X", 1, -0.5, 0.5), ("Mitte Y", 2, -0.5, 0.5)],
+            CompNodeKind::Ellipse | CompNodeKind::Rectangle => &[("Mitte X", 1, -0.5, 0.5), ("Mitte Y", 2, -0.5, 0.5), ("Breite", 7, 0.01, 2.0), ("Höhe", 8, 0.01, 2.0), ("Winkel", 3, -180.0, 180.0), ("Weichheit", 5, 0.0, 1.0)],
+            CompNodeKind::Plane3D => &[("Größe", 0, 0.05, 5.0), ("Drehen (senkrechte Achse)", 1, -1.0, 1.0), ("Kippen (waagrechte Achse)", 2, -1.0, 1.0), ("Winkel", 3, -180.0, 180.0)],
+            CompNodeKind::Noise => &[("Größe", 0, 0.2, 20.0), ("Dichte", 4, 0.0, 1.0), ("Tempo", 6, 0.0, 3.0)],
+            CompNodeKind::Particles => &[("Anzahl je Sekunde", 4, 1.0, 600.0), ("Teilchengröße", 0, 0.001, 0.1), ("Richtung", 3, -180.0, 180.0), ("Tempo", 6, 0.0, 2.0), ("Quelle X", 1, -0.6, 0.6), ("Quelle Y", 2, -0.6, 0.6)],
+            CompNodeKind::Effect => &[("Stärke", 4, 0.0, 1.0)],
+            _ => &[],
+        };
+        let mut jump = None;
+        egui::Grid::new("compinsp").num_columns(2).show(ui, |ui| {
+            match n.kind {
+                CompNodeKind::MediaIn => {
+                    ui.label("Quelle");
+                    ui.label("Bild des Timeline-Clips");
                     ui.end_row();
                 }
+                CompNodeKind::MediaOut => {
+                    ui.label("Ziel");
+                    ui.label("Ergebnis zurück in die Timeline");
+                    ui.end_row();
+                }
+                CompNodeKind::Text => {
+                    ui.label("Text");
+                    changed |= ui.add(egui::TextEdit::multiline(&mut n.p_text).desired_rows(2)).changed();
+                    ui.end_row();
+                }
+                CompNodeKind::Media => {
+                    ui.label("Medium");
+                    let cur = n.media.and_then(|m| pool.iter().find(|p| p.0 == m)).map(|p| p.1.clone()).unwrap_or_else(|| "– bitte wählen –".into());
+                    egui::ComboBox::from_id_salt("compmedia").selected_text(cur).width(190.0).show_ui(ui, |ui| {
+                        for (id, name) in &pool {
+                            changed |= ui.selectable_value(&mut n.media, Some(*id), name).changed();
+                        }
+                    });
+                    ui.end_row();
+                }
+                CompNodeKind::Effect => {
+                    let fx = n.fx.get_or_insert_with(|| Fx::new(FxKind::GaussianBlur));
+                    ui.label("Effekt");
+                    egui::ComboBox::from_id_salt("compfx").selected_text(fx.name()).width(190.0).show_ui(ui, |ui| {
+                        for p in crate::ofx::list().iter().filter(|p| p.error.is_empty()) {
+                            if ui.selectable_label(fx.ofx.as_ref().is_some_and(|o| o.id == p.id), format!("🔌 {}", p.label)).clicked() {
+                                *fx = Fx::plugin(p);
+                                changed = true;
+                            }
+                        }
+                        for k in FxKind::ALL {
+                            if ui.selectable_label(fx.kind == k, k.name()).clicked() {
+                                *fx = Fx::new(k);
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    let (a, b) = fx.kind.amount_range();
+                    ui.label("Stärke");
+                    changed |= ui.add(egui::Slider::new(&mut fx.amount, a..=b)).changed();
+                    ui.end_row();
+                    for (i, (name, lo, hi, _)) in fx.kind.params().iter().enumerate() {
+                        ui.label(*name);
+                        let mut v = fx.get(i);
+                        if ui.add(egui::Slider::new(&mut v, *lo..=*hi)).changed() {
+                            fx.set(i, v);
+                            changed = true;
+                        }
+                        ui.end_row();
+                    }
+                }
+                _ => {}
             }
-            CompNodeKind::Blur => {
-                ui.label("Radius");
-                changed |= ui.add(egui::Slider::new(&mut n.p_amount, 0.0..=60.0)).changed();
+            let list = if n.kind == CompNodeKind::Effect { &[] } else { list };
+            for (name, p, lo, hi) in list.iter() {
+                ui.label(*name);
+                ui.horizontal(|ui| {
+                    let anim = n.keys.iter().any(|k| k.param == *p);
+                    let mut v = *n.at(rel as f64).pv(*p);
+                    if ui.add(egui::Slider::new(&mut v, *lo..=*hi)).changed() {
+                        if anim {
+                            comp_key(n, *p, rel, v);
+                        } else {
+                            *n.pv(*p) = v;
+                        }
+                        changed = true;
+                    }
+                    let here = n.keys.iter().position(|k| k.param == *p && k.frame == rel);
+                    let col = if anim { ACCENT } else { TXT_DIM };
+                    if ui.add(egui::Button::new(RichText::new(if here.is_some() { "◆" } else { "◇" }).color(col)).frame(false)).on_hover_text(if here.is_some() { "Keyframe entfernen" } else { "Keyframe setzen – der Wert wird animiert" }).clicked() {
+                        match here {
+                            Some(i) => {
+                                n.keys.remove(i);
+                                if !n.keys.iter().any(|k| k.param == *p) {
+                                    *n.pv(*p) = v;
+                                }
+                            }
+                            None => comp_key(n, *p, rel, v),
+                        }
+                        changed = true;
+                    }
+                    if anim {
+                        let mut f: Vec<i64> = n.keys.iter().filter(|k| k.param == *p).map(|k| k.frame).collect();
+                        f.sort();
+                        for (t, to) in [("◂", f.iter().rev().find(|x| **x < rel)), ("▸", f.iter().find(|x| **x > rel))] {
+                            if ui.add_enabled(to.is_some(), egui::Button::new(t).small()).clicked() {
+                                jump = to.copied();
+                            }
+                        }
+                    }
+                });
                 ui.end_row();
             }
-            CompNodeKind::Glow => {
-                ui.label("Stärke");
-                changed |= ui.add(egui::Slider::new(&mut n.p_amount, 0.0..=1.0)).changed();
-                ui.end_row();
+            match n.kind {
+                CompNodeKind::Text | CompNodeKind::Background | CompNodeKind::Noise | CompNodeKind::Particles => {
+                    ui.label("Farbe");
+                    changed |= color_edit_u8(ui, &mut n.p_color);
+                    ui.end_row();
+                }
+                _ => {}
             }
-            CompNodeKind::ColorCorrect => {
-                ui.label("Sättigung");
-                changed |= ui.add(egui::Slider::new(&mut n.p_amount, 0.0..=2.0)).changed();
-                ui.end_row();
-                ui.label("Gain");
-                changed |= ui.add(egui::Slider::new(&mut n.p_size, 0.0..=2.5)).changed();
-                ui.end_row();
-                ui.label("Farbton");
-                changed |= ui.add(egui::Slider::new(&mut n.p_angle, -180.0..=180.0)).changed();
-                ui.end_row();
-            }
-            CompNodeKind::Brightness => {
-                ui.label("Helligkeit");
-                changed |= ui.add(egui::Slider::new(&mut n.p_amount, -1.0..=1.0)).changed();
-                ui.end_row();
-                ui.label("Kontrast");
-                changed |= ui.add(egui::Slider::new(&mut n.p_size, 0.0..=3.0)).changed();
-                ui.end_row();
-            }
-            CompNodeKind::Text => {
-                ui.label("Text");
-                changed |= ui.add(egui::TextEdit::multiline(&mut n.p_text).desired_rows(2)).changed();
-                ui.end_row();
-                ui.label("Größe");
-                changed |= ui.add(egui::Slider::new(&mut n.p_size, 0.01..=0.5)).changed();
-                ui.end_row();
-                ui.label("Mitte X");
-                changed |= ui.add(egui::Slider::new(&mut n.p_x, -0.5..=0.5)).changed();
-                ui.end_row();
-                ui.label("Mitte Y");
-                changed |= ui.add(egui::Slider::new(&mut n.p_y, -0.5..=0.5)).changed();
-                ui.end_row();
-                ui.label("Farbe");
-                changed |= color_edit_u8(ui, &mut n.p_color);
-                ui.end_row();
-                ui.label("Fett");
-                changed |= ui.checkbox(&mut n.p_invert, "").changed();
-                ui.end_row();
-            }
-            CompNodeKind::Background => {
-                ui.label("Farbe");
-                changed |= color_edit_u8(ui, &mut n.p_color);
-                ui.end_row();
-            }
-            CompNodeKind::Ellipse | CompNodeKind::Rectangle => {
-                ui.label("Mitte X");
-                changed |= ui.add(egui::Slider::new(&mut n.p_x, -0.5..=0.5)).changed();
-                ui.end_row();
-                ui.label("Mitte Y");
-                changed |= ui.add(egui::Slider::new(&mut n.p_y, -0.5..=0.5)).changed();
-                ui.end_row();
-                ui.label("Breite");
-                changed |= ui.add(egui::Slider::new(&mut n.p_w, 0.01..=2.0)).changed();
-                ui.end_row();
-                ui.label("Höhe");
-                changed |= ui.add(egui::Slider::new(&mut n.p_h, 0.01..=2.0)).changed();
-                ui.end_row();
-                ui.label("Winkel");
-                changed |= ui.add(egui::Slider::new(&mut n.p_angle, -180.0..=180.0)).changed();
-                ui.end_row();
-                ui.label("Weichheit");
-                changed |= ui.add(egui::Slider::new(&mut n.p_soft, 0.0..=1.0)).changed();
-                ui.end_row();
-                ui.label("Umkehren");
+            let sw = match n.kind {
+                CompNodeKind::Transform => "Spiegeln",
+                CompNodeKind::Text => "Fett",
+                CompNodeKind::Ellipse | CompNodeKind::Rectangle => "Umkehren",
+                _ => "",
+            };
+            if !sw.is_empty() {
+                ui.label(sw);
                 changed |= ui.checkbox(&mut n.p_invert, "").changed();
                 ui.end_row();
             }
         });
+        let nid = n.id as usize;
+        if let (CompNodeKind::Effect, Some(o)) = (n.kind, n.fx.as_mut().and_then(|f| f.ofx.as_mut())) {
+            let shot = crate::ofx::Shot { key: crate::ofx::place_key(cid, 1000 + nid, o), time: rel, len: clen, fps, scale: 1.0 };
+            changed |= crate::ofx_ui::controls(ui, o, shot, psize);
+        }
+        let mut note = None;
+        if let Some(sc) = n.scene.as_mut() {
+            let o = crate::scene_ui::controls(ui, sc, rel);
+            changed |= o.changed;
+            jump = jump.or(o.jump);
+            note = o.note;
+        }
+        if let Some(n) = note {
+            self.notify(n);
+        }
+        if let Some(f) = jump {
+            let s = self.tl().clip(cid).map(|c| c.start).unwrap_or(0);
+            self.seek(s + f);
+        }
         if changed {
             self.label("Knoten-Parameter");
         }
     }
+}
+
+fn comp_key(n: &mut CompNode, param: u8, frame: i64, value: f32) {
+    n.keys.retain(|k| !(k.param == param && k.frame == frame));
+    n.keys.push(CompKey { param, frame, value });
+    n.keys.sort_by_key(|k| k.frame);
 }

@@ -11,6 +11,12 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PrefsExt {
+    /// name shown to others in a common project
+    pub team_name: String,
+    /// compute pictures without the graphics card
+    pub gpu_off: bool,
+    /// ask GitHub for a newer version at the start
+    pub update_check: bool,
     pub hidden_pages: Vec<Page>,
     pub hide_page_bar: bool,
     pub layouts: Vec<(String, Layout)>,
@@ -34,6 +40,9 @@ pub struct PrefsExt {
     pub input_monitor: u8,
     pub fx_preview_half: bool,
     pub fx_auto_connect_off: bool,
+    /// Whisper model file and language for subtitles from speech
+    pub speech_model: String,
+    pub speech_lang: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -74,6 +83,10 @@ pub enum BgResult {
     Cache(Vec<(u64, usize, usize, Vec<u8>)>),
     Track(Id, usize, Vec<[f32; 3]>),
     Silence(Vec<(i64, i64)>),
+    /// clip, node, file, medium
+    Mask(Id, usize, String, Id),
+    Exchange(crate::interchange::Import, Vec<MediaItem>),
+    Subtitles(Id, Vec<(f64, f64, String)>),
     Failed(String),
 }
 
@@ -103,6 +116,11 @@ pub struct Remote {
 }
 
 pub struct ExtraState {
+    pub plugins_checked: bool,
+    pub vst_running: bool,
+    pub ai: crate::ai_ui::AiPreview,
+    pub team: Option<crate::team::Team>,
+    pub service: crate::service_ui::Service,
     // view
     pub single_viewer: bool,
     pub viewer_source: bool,
@@ -175,6 +193,8 @@ pub struct ExtraState {
     pub split_marks: [Option<i64>; 4],
     pub last_vols: Vec<(Id, f32)>,
     pub burn_view: (bool, bool),
+    /// open channel strip: track number, usize::MAX = sum
+    pub strip: Option<usize>,
     pub last_color_clip: Option<Id>,
     /// (w, h, opts, base hash) of the last main viewer render
     pub view_params: Option<(usize, usize, crate::render::RenderOpts, u64)>,
@@ -185,6 +205,11 @@ pub struct ExtraState {
 impl Default for ExtraState {
     fn default() -> Self {
         ExtraState {
+            plugins_checked: false,
+            vst_running: false,
+            ai: Default::default(),
+            team: None,
+            service: Default::default(),
             single_viewer: false,
             viewer_source: false,
             source_tape: false,
@@ -250,6 +275,7 @@ impl Default for ExtraState {
             split_marks: [None; 4],
             last_vols: vec![],
             burn_view: (false, false),
+            strip: None,
             last_color_clip: None,
             view_params: None,
             show_menu: None,
@@ -294,6 +320,7 @@ pub enum XDialog {
     GradePreset { name: String },
     Version { name: String },
     SpeedPreset,
+    Speech,
 }
 
 pub fn ext_hash(b: &[u8], salt: u64) -> u64 {
@@ -307,7 +334,7 @@ pub fn ext_hash(b: &[u8], salt: u64) -> u64 {
 /// Serve the latest viewer frame as JPEG to browsers on the local network.
 pub fn start_remote(port: u16) -> Result<Remote, String> {
     use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind(("0.0.0.0", port)).map_err(|e| e.to_string())?;
+    let listener = std::net::TcpListener::bind((if crate::dlg::headless() { "127.0.0.1" } else { "0.0.0.0" }, if crate::dlg::headless() { 0 } else { port })).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let frame: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(vec![]));

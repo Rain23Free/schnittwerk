@@ -25,15 +25,29 @@ impl App {
         let w = (w as usize / 2 * 2).max(2);
         let h = ((w as f32 / aspect) as usize / 2 * 2).max(2);
         opts.bypass_fx |= self.x.bypass_fx;
+        opts.fast = self.play.is_some();
+        opts.live = true;
         opts.burn_timecode |= self.x.burn_view.0;
         opts.burn_clipname |= self.x.burn_view.1;
         let tl = self.tl();
         let frame = tl.playhead;
         // base hash: everything except the frame number (used by the render cache)
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        serde_json::to_vec(tl).unwrap_or_default().hash(&mut hasher);
+        let mut still = tl.clone();
+        still.playhead = 0;
+        serde_json::to_vec(&still).unwrap_or_default().hash(&mut hasher);
         serde_json::to_vec(&self.project.settings).unwrap_or_default().hash(&mut hasher);
-        self.project.media.len().hash(&mut hasher);
+        serde_json::to_vec(&self.project.ext.groups).unwrap_or_default().hash(&mut hasher);
+        for m in &self.project.media {
+            (m.id, m.offline, &m.path, &m.proxy, m.ext.input_cs, m.ext.matrix, m.ext.full_range, m.ext.raw.as_ref().map(|r| (r.exposure.to_bits(), r.kelvin.to_bits(), r.tint.to_bits(), r.recover, r.log))).hash(&mut hasher);
+        }
+        // nested timelines may have been changed
+        if tl.video.iter().flat_map(|t| &t.clips).any(|c| self.project.media(c.media).is_some_and(|m| m.compound_timeline.is_some())) {
+            for t in self.project.timelines.iter().filter(|t| t.id != tl.id) {
+                serde_json::to_vec(&t.video).unwrap_or_default().hash(&mut hasher);
+            }
+        }
+        (self.prefs.use_proxies, opts.alpha).hash(&mut hasher);
         (w, h).hash(&mut hasher);
         opts.bypass_grades.hash(&mut hasher);
         opts.bypass_fx.hash(&mut hasher);
@@ -74,7 +88,15 @@ impl App {
         let mut src = ViewerSources { svc: &self.frames, max_w: w, max_h: h, owner_salt: 0, all_ready: true, use_proxy: self.prefs.use_proxies };
         let img = r.render(tl, frame, &mut src);
         let ready = src.all_ready;
-        let mut rgba = img.to_rgba8();
+        let hdr = self.project.settings.hdr();
+        let mut rgba = if hdr > 0 {
+            // most screens cannot show it: bright parts are bent for the preview, the export keeps them
+            let mut i = img.clone();
+            crate::render::transform_img(&mut i, &crate::colorspace::Transform::hdr_to_sdr(hdr));
+            i.to_rgba8()
+        } else {
+            img.to_rgba8()
+        };
         self.last_img = Some(img);
         if ready && main_view && self.prefs.x.cache_mode == 1 && self.play.is_some() {
             // smart cache: keep frames rendered during playback for the next pass
@@ -143,7 +165,7 @@ impl App {
         if self.page == Page::Color {
             if let Some(c) = self.color_clip() {
                 let ni = self.color.node;
-                if self.tl().clip(c).and_then(|cl| cl.grade.nodes.get(ni)).is_some_and(|n| n.qualifier.show_matte && n.qualifier.enabled) {
+                if self.color.target == crate::grade_ui::GradeTarget::Clip && self.tl().clip(c).and_then(|cl| cl.grade.nodes.get(ni)).is_some_and(|n| n.qualifier.show_matte && (n.qualifier.enabled || n.x.ai.enabled)) {
                     opts.matte = Some((c, ni));
                 }
             }
@@ -162,6 +184,7 @@ impl App {
             self.wipe_view(ui, &p, r, name);
         }
         self.view_guides(&p, r);
+        self.plugin_badge(ui, r);
         if self.page == Page::Color && self.color.split {
             if let Some(cid) = self.color_clip() {
                 let opts = RenderOpts { ungraded_clip: Some(cid), ..Default::default() };
@@ -186,11 +209,16 @@ impl App {
             // power window outline of the selected node
             if let Some(cid) = self.color_clip() {
                 let ni = self.color.node;
-                if let Some(win) = self.tl().clip(cid).and_then(|c| c.grade.nodes.get(ni)).map(|n| n.window.clone()) {
-                    if win.enabled {
+                if let Some(win) = self.grade_ref().and_then(|g| g.nodes.get(ni)).map(|n| n.window.clone()) {
+                    if win.enabled && self.color.pick == crate::grade_ui::Pick::None {
                         self.window_overlay(ui, r, cid, ni, win);
                     }
                 }
+            }
+            if self.color.pick == crate::grade_ui::Pick::Ai {
+                self.ai_overlay(ui, r);
+            } else if self.color.pick != crate::grade_ui::Pick::None {
+                self.pick_overlay(ui, r);
             }
         }
         if overlays && (self.page == Page::Edit || self.page == Page::Cut) && self.inspector_tab == 0 && self.show_inspector {
@@ -225,11 +253,11 @@ impl App {
         };
         let orig = self.tl().clip(cid).map(|c| c.grade.clone());
         if let Some(c) = self.tl_mut_silent(cid) {
-            c.grade = g;
+            c.set_grade(g);
         }
         let (tex2, _) = self.render_viewer_tex(ui, &format!("{name}_wipe"), r.width(), RenderOpts { subtitles: false, ..Default::default() });
         if let (Some(o), Some(c)) = (orig, self.tl_mut_silent(cid)) {
-            c.grade = o;
+            c.set_grade(o);
         }
         let half = Rect::from_min_max(r.min, pos2(r.center().x, r.max.y));
         p.image(tex2, half, Rect::from_min_max(pos2(0.0, 0.0), pos2(0.5, 1.0)), Color32::WHITE);
@@ -323,7 +351,12 @@ impl App {
         }
     }
 
-    fn window_overlay(&mut self, ui: &mut Ui, r: Rect, cid: Id, ni: usize, win: PowerWindow) {
+    fn window_overlay(&mut self, ui: &mut Ui, r: Rect, cid: Id, ni: usize, mut win: PowerWindow) {
+        // a tracked mask is drawn (and edited) where it is at the playhead
+        let ph = self.tl().playhead;
+        let off = self.tl().clip(cid).and_then(|c| crate::cmd_view::track_offset(&win.track, (ph - c.start) as f32)).unwrap_or((0.0, 0.0));
+        win.cx += off.0;
+        win.cy += off.1;
         let p = ui.painter_at(r);
         let c = pos2(r.left() + win.cx * r.width(), r.top() + win.cy * r.height());
         let stroke = Stroke::new(1.0, Color32::from_rgb(230, 230, 230));
@@ -340,19 +373,43 @@ impl App {
                 p.add(egui::Shape::closed_line(pts, stroke));
             }
             WindowShape::Rectangle => {
-                p.rect_stroke(Rect::from_center_size(c, vec2(win.w * r.width(), win.h * r.height())), 0.0, stroke, egui::StrokeKind::Middle);
+                let (s, co) = win.angle.to_radians().sin_cos();
+                let pts = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(a, b): (f32, f32)| {
+                    let (x, y) = (a * win.w * r.width(), b * win.h * r.height());
+                    c + vec2(x * co - y * s, x * s + y * co)
+                });
+                p.add(egui::Shape::closed_line(pts.to_vec(), stroke));
             }
             WindowShape::Linear => {
                 let (s, co) = win.angle.to_radians().sin_cos();
                 let d = vec2(co, s) * r.width();
                 p.line_segment([c - d, c + d], stroke);
             }
+            WindowShape::Polygon => self.polygon_overlay(ui, r, ni, &win),
+        }
+        if matches!(win.shape, WindowShape::Circle | WindowShape::Rectangle) {
+            // handle at the lower right corner: size
+            let (s, co) = win.angle.to_radians().sin_cos();
+            let (hx, hy) = (win.w * 0.5 * r.width(), win.h * 0.5 * r.height());
+            let h = c + vec2(hx * co - hy * s, hx * s + hy * co);
+            let resp = ui.interact(Rect::from_center_size(h, vec2(14.0, 14.0)), ui.id().with("winsize"), Sense::drag());
+            p.rect_filled(Rect::from_center_size(h, vec2(7.0, 7.0)), 0.0, if resp.hovered() || resp.dragged() { ACCENT } else { Color32::WHITE });
+            if resp.dragged() {
+                let q = h + resp.drag_delta() - c;
+                let (x, y) = (q.x * co + q.y * s, -q.x * s + q.y * co);
+                if let Some(n) = self.grade_mut().and_then(|g| g.nodes.get_mut(ni)) {
+                    n.window.w = (x * 2.0 / r.width()).clamp(0.01, 2.0);
+                    n.window.h = (y * 2.0 / r.height()).clamp(0.01, 2.0);
+                }
+                self.label("Fenstergröße");
+            }
+            resp.on_hover_text("Ziehen: Größe");
         }
         p.circle_filled(c, 4.0, Color32::WHITE);
         let resp = ui.interact(Rect::from_center_size(c, vec2(16.0, 16.0)), ui.id().with("winctr"), Sense::drag());
         if resp.dragged() {
             let d = resp.drag_delta();
-            if let Some(n) = self.tlm().clip_mut(cid).and_then(|c| c.grade.nodes.get_mut(ni)) {
+            if let Some(n) = self.grade_mut().and_then(|g| g.nodes.get_mut(ni)) {
                 n.window.cx = (n.window.cx + d.x / r.width()).clamp(-0.5, 1.5);
                 n.window.cy = (n.window.cy + d.y / r.height()).clamp(-0.5, 1.5);
             }
@@ -572,7 +629,7 @@ impl App {
                     MediaKind::Title => {
                         let c = crate::edit_ops::new_clip(&mut self.project.clone(), &m, 0, 125, 0.0);
                         let mut bg = Img::filled(w, h, [0.0, 0.0, 0.0, 1.0]);
-                        let t = crate::imgops::render_title(m.title.unwrap_or(TitleKind::Text), &c.title.unwrap_or_default(), w, h, (self.source.pos / m.duration.max(0.1)) as f32);
+                        let t = crate::titles::render_title(m.title.unwrap_or(TitleKind::Text), &c.title.unwrap_or_default(), w, h, (self.source.pos / m.duration.max(0.1) * 125.0) as i64, 125);
                         crate::imgops::composite(&mut bg, &t, &Transform::default(), 1.0, 1.0);
                         bg
                     }

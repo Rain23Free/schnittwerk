@@ -123,7 +123,7 @@ impl App {
                             } else {
                                 c.start += d;
                                 c.duration -= d;
-                                c.source_in = (c.source_in + d as f64 / fps * c.speed).max(0.0);
+                                c.source_in = (c.source_in + c.src_offset(d as f64, fps)).max(0.0);
                                 c.shift_keys(d);
                             }
                         }
@@ -149,7 +149,7 @@ impl App {
                                 c.start = f;
                             } else {
                                 c.duration -= d;
-                                c.source_in = (c.source_in + d as f64 / fps * c.speed).max(0.0);
+                                c.source_in = (c.source_in + c.src_offset(d as f64, fps)).max(0.0);
                                 c.shift_keys(d);
                             }
                         }
@@ -283,11 +283,14 @@ impl App {
         match a {
             // ------------------------------------------------ Schnittwerk / Datei
             Action::PagePhoto => self.page = Page::Photo,
-            Action::CheckUpdates => {
-                self.dialog = Some(Dialog::Message {
-                    title: "Nach Updates suchen".into(),
-                    text: format!("Schnittwerk {} ist installiert.\nDas Programm baut keine Verbindung ins Internet auf; neue Versionen kommen als neue Programmdatei.", env!("CARGO_PKG_VERSION")),
-                })
+            Action::CheckUpdates => self.open_update(),
+            Action::ReportError => self.open_report(),
+            Action::ToggleGpu => {
+                self.prefs.x.gpu_off = !self.prefs.x.gpu_off;
+                crate::gpu::set_enabled(!self.prefs.x.gpu_off);
+                self.save_prefs();
+                self.tex_keys.clear();
+                self.notify(crate::gpu::status());
             }
             Action::ExtrasManager => self.x.dlg = Some(XDialog::ExtrasManager),
             Action::NewSmartBin => self.x.dlg = Some(XDialog::SmartBin { name: format!("Smart Bin {}", self.project.ext.smart_bins.len() + 1), field: 1, text: String::new() }),
@@ -306,11 +309,13 @@ impl App {
                 self.notify(format!("Timeline „{name}“ geschlossen – „{}“ ist geöffnet", self.tl().name));
             }
             Action::CloseProject => {
+                self.team_leave();
                 if self.dirty {
                     self.save_project();
                 }
                 self.stop();
                 let old = self.project.name.clone();
+                self.color.snaps.clear();
                 self.project = Project::new("Unbenanntes Projekt");
                 self.project_path = None;
                 self.after_project_switch();
@@ -349,12 +354,9 @@ impl App {
             Action::ProjectNotes => self.x.dlg = Some(XDialog::Notes { text: self.project.notes.clone() }),
             Action::SingleUser => {
                 if self.project.ext.collab {
-                    self.project.ext.collab = false;
-                    if let Some(p) = &self.project_path {
-                        let _ = std::fs::remove_file(p.with_extension("swlock"));
-                    }
+                    self.team_off();
                     self.label("Allein arbeiten");
-                    self.notify("Sie arbeiten wieder allein am Projekt");
+                    self.notify("Sie arbeiten wieder allein. Das Projekt bleibt im gemeinsamen Ordner; für eine eigene Fassung bitte „Speichern unter“");
                 } else {
                     self.notify("Sie arbeiten bereits allein am Projekt");
                 }
@@ -383,7 +385,7 @@ impl App {
                 self.notify(format!("Reconforming mit Bin „{bn}“: {n} Clip(s) neu verknüpft (Clips mit Conform-Zwang bleiben)"));
             }
             Action::ReconformStorage => {
-                let Some(dir) = rfd::FileDialog::new().set_title("Ordner mit den neuen Mediendateien").pick_folder() else {
+                let Some(dir) = crate::dlg::file().set_title("Ordner mit den neuen Mediendateien").pick_folder() else {
                     self.notify("Reconforming abgebrochen");
                     return;
                 };
@@ -983,7 +985,7 @@ impl App {
                     let mut i = 1;
                     while i < t.clips.len() {
                         let (l, r) = (&t.clips[i - 1], &t.clips[i]);
-                        let cont = l.media == r.media && l.end() == r.start && (l.speed - r.speed).abs() < 1e-6 && l.reverse == r.reverse && !l.freeze && !r.freeze && ((l.source_in + l.duration as f64 / fps * l.speed) - r.source_in).abs() < 1.5 / fps;
+                        let cont = l.media == r.media && l.end() == r.start && (l.speed - r.speed).abs() < 1e-6 && l.reverse == r.reverse && !l.freeze && !r.freeze && ((l.source_in + l.source_len(fps)) - r.source_in).abs() < 1.5 / fps;
                         if cont && (near.contains(&l.id) || near.contains(&r.id)) {
                             let r = t.clips.remove(i);
                             let l = &mut t.clips[i - 1];
@@ -1039,11 +1041,13 @@ impl App {
                 let tid = self.project.current_timeline;
                 let name = self.tl().name.clone();
                 let dur = self.tl().end() as f64 / fps;
+                let sound = self.tl().audio.iter().any(|t| !t.clips.is_empty());
                 let existing = self.project.media.iter().find(|m| m.kind == MediaKind::Compound && m.compound_timeline == Some(tid) && !m.multicam).map(|m| m.id);
                 let id = match existing {
                     Some(id) => {
                         if let Some(m) = self.project.media_mut(id) {
                             m.duration = dur.max(0.04);
+                            m.has_audio = sound;
                         }
                         id
                     }
@@ -1057,6 +1061,9 @@ impl App {
                         m.width = self.project.settings.width;
                         m.height = self.project.settings.height;
                         m.has_video = true;
+                        m.has_audio = sound;
+                        m.audio_channels = 2;
+                        m.sample_rate = 48000;
                         m.compound_timeline = Some(tid);
                         m.codec = "Timeline".into();
                         self.project.media.push(m);
@@ -1564,12 +1571,12 @@ impl App {
         self.project.jobs.push(RenderJob { id, timeline: tl, settings: r, status: JobStatus::Queued, progress: 0.0, message: "Wartet".into(), output: String::new() });
         self.render_all = true;
         self.start_next_job();
-        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+        let _ = !crate::dlg::headless() && std::process::Command::new("explorer").arg(&dir).spawn().is_ok();
         self.notify(format!("„{}“ wird für die externe Bearbeitung nach {} gerendert", c.name, dir.display()));
     }
 
     fn import_edl(&mut self) {
-        let Some(f) = rfd::FileDialog::new().add_filter("EDL", &["edl"]).pick_file() else {
+        let Some(f) = crate::dlg::file().add_filter("EDL", &["edl"]).pick_file() else {
             self.notify("Import abgebrochen");
             return;
         };
@@ -1577,9 +1584,13 @@ impl App {
             self.notify("EDL konnte nicht gelesen werden");
             return;
         };
+        self.import_edl_text(&text);
+    }
+    pub fn import_edl_text(&mut self, text: &str) {
         let fps = self.fps();
         struct Ev {
             src_in: i64,
+            src_out: i64,
             rec_in: i64,
             rec_out: i64,
             video: bool,
@@ -1604,7 +1615,7 @@ impl App {
             if p.len() >= 8 && p[0].chars().all(|c| c.is_ascii_digit()) {
                 let tcs: Vec<i64> = p[p.len() - 4..].iter().filter_map(|t| parse_tc(t, fps)).collect();
                 if tcs.len() == 4 {
-                    evs.push(Ev { src_in: tcs[0], rec_in: tcs[2], rec_out: tcs[3], video: p[2].contains('V'), reel: p[1].to_string(), name: String::new() });
+                    evs.push(Ev { src_in: tcs[0], src_out: tcs[1], rec_in: tcs[2], rec_out: tcs[3], video: p[2].contains('V'), reel: p[1].to_string(), name: String::new() });
                 }
             }
         }
@@ -1626,6 +1637,11 @@ impl App {
             };
             let mut c = edit_ops::new_clip(&mut self.project, &m, e.rec_in - rec0, (e.rec_out - e.rec_in).max(1), e.src_in as f64 / fps);
             c.name = m.name.clone();
+            // different lengths of source and record mean a speed change
+            let (s, r) = ((e.src_out - e.src_in) as f64, (e.rec_out - e.rec_in).max(1) as f64);
+            if s > 0.0 && (s - r).abs() > 1.0 {
+                c.speed = s / r;
+            }
             let tl = self.project.timelines.iter_mut().find(|t| t.id == tid).unwrap();
             if e.video && m.has_video {
                 tl.video[0].clips.push(c.clone());
@@ -1654,7 +1670,7 @@ impl App {
     }
 
     fn import_meta_csv(&mut self) {
-        let Some(f) = rfd::FileDialog::new().add_filter("CSV", &["csv", "txt"]).pick_file() else {
+        let Some(f) = crate::dlg::file().add_filter("CSV", &["csv", "txt"]).pick_file() else {
             self.notify("Import abgebrochen");
             return;
         };
@@ -1705,7 +1721,7 @@ impl App {
 
     fn export_meta_csv(&mut self, timeline: bool) {
         let name = if timeline { format!("{} Metadaten.csv", self.tl().name) } else { "Media Pool Metadaten.csv".to_string() };
-        let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name(name).save_file() else {
+        let Some(p) = crate::dlg::file().add_filter("CSV", &["csv"]).set_file_name(name).save_file() else {
             self.notify("Export abgebrochen");
             return;
         };

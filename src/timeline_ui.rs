@@ -342,6 +342,9 @@ impl App {
                 // waveform
                 if row.kind == TrackKind::Audio && waves {
                     if let Some(m) = &m {
+                        if m.kind == MediaKind::Compound && m.has_audio && self.audio_cache.get(m).is_none() {
+                            crate::audio::compound_buf(&self.project, m, &self.audio_cache, false, 0);
+                        }
                         if let Some(buf) = self.audio_cache.get(m) {
                             let wr = Rect::from_min_max(pos2(r.left(), r.top() + 12.0), r.max);
                             let mid = wr.center().y;
@@ -352,8 +355,8 @@ impl App {
                             for x in x_start..x_end {
                                 let fa = xf(x as f32);
                                 let fb = xf(x as f32 + 1.0);
-                                let sa = c.source_in + (fa - c.start as f64) / fps * c.speed;
-                                let sb = c.source_in + (fb - c.start as f64) / fps * c.speed;
+                                let sa = c.source_in + c.src_offset(fa - c.start as f64, fps);
+                                let sb = c.source_in + c.src_offset(fb - c.start as f64, fps);
                                 let ia = ((sa * 100.0) as usize).min(buf.peaks.len());
                                 let ib = ((sb * 100.0) as usize).max(ia + 1).min(buf.peaks.len());
                                 if ia >= ib {
@@ -840,7 +843,7 @@ impl App {
                                         c.start += d;
                                         c.duration -= d;
                                         if !c.reverse {
-                                            c.source_in = (c.source_in + d as f64 / fps * c.speed).max(0.0);
+                                            c.source_in = (c.source_in + c.src_offset(d as f64, fps)).max(0.0);
                                         }
                                     }
                                     if ripple {
@@ -887,7 +890,7 @@ impl App {
                                         } else {
                                             c.start += d;
                                             c.duration -= d;
-                                            c.source_in = (c.source_in + d as f64 / fps * c.speed).max(0.0);
+                                            c.source_in = (c.source_in + c.src_offset(d as f64, fps)).max(0.0);
                                         }
                                     }
                                 }
@@ -1184,7 +1187,7 @@ impl App {
         let total = (end.max(min_len) as f32 * 1.1).max(1.0);
         let vis = content.width() / view.ppf;
         let a = sbar.left() + (view.scroll / total).clamp(0.0, 1.0) * sbar.width();
-        let w = (vis / total * sbar.width()).clamp(20.0, sbar.width());
+        let w = (vis / total * sbar.width()).max(20.0).min(sbar.width().max(1.0));
         let thumb = Rect::from_min_size(pos2(a, sbar.top() + 2.0), vec2(w, sbar.height() - 4.0));
         let p2 = ui.painter_at(sbar);
         p2.rect_filled(thumb, 3.0, BG3);
@@ -1527,7 +1530,7 @@ impl App {
             DragItem::Fx(kind) => match on_clip {
                 Some(id) => {
                     if let Some(c) = self.tlm().clip_mut(id) {
-                        c.fx.push(Fx { kind, amount: kind.default_amount(), enabled: true });
+                        c.fx.push(Fx::new(kind));
                     }
                     self.sel.clear();
                     self.sel.insert(id);
@@ -1536,6 +1539,10 @@ impl App {
                     self.label("Effekt hinzufügen");
                 }
                 None => self.notify("Effekt auf einen Clip ziehen"),
+            },
+            DragItem::Plugin(p) => match on_clip {
+                Some(id) => self.add_plugin(&[id], &p),
+                None => self.notify("Plugin auf einen Clip ziehen"),
             },
             DragItem::Transition(kind) => match on_clip {
                 Some(id) => {
@@ -1576,7 +1583,7 @@ impl App {
                 Some(id) => {
                     if let Some(g) = self.project.stills.iter().find(|s| s.id == sid).map(|s| s.grade.clone()) {
                         if let Some(c) = self.tlm().clip_mut(id) {
-                            c.grade = g;
+                            c.set_grade(g);
                         }
                         self.label("Grade aus Galerie");
                     }

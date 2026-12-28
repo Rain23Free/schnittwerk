@@ -206,7 +206,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             if ui.button("Fotos importieren …").clicked() {
-                if let Some(files) = rfd::FileDialog::new().add_filter("Bilder", &["jpg", "jpeg", "png", "tif", "tiff", "bmp", "webp", "gif"]).pick_files() {
+                if let Some(files) = crate::dlg::file().add_filter("Bilder", &["jpg", "jpeg", "png", "tif", "tiff", "bmp", "webp", "gif"]).pick_files() {
                     let n = files.len();
                     let album = self.photo.album.clone();
                     let before: std::collections::HashSet<Id> = self.project.media.iter().map(|m| m.id).collect();
@@ -499,7 +499,7 @@ impl App {
                     self.notify("Keine Fotos zum Exportieren");
                     return;
                 }
-                let Some(dir) = rfd::FileDialog::new().set_title("Zielordner für den Foto-Export").pick_folder() else {
+                let Some(dir) = crate::dlg::file().set_title("Zielordner für den Foto-Export").pick_folder() else {
                     self.notify("Export abgebrochen");
                     return;
                 };

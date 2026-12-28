@@ -127,7 +127,7 @@ impl App {
             v.1 = g;
         }
         if let Some(v) = c.ext.versions.iter().find(|v| v.0 == name).cloned() {
-            c.grade = v.1;
+            c.set_grade(v.1);
             c.ext.version = name.to_string();
         }
         self.color.node = 0;
@@ -152,7 +152,7 @@ impl App {
         let ids: Vec<Id> = if self.sel.is_empty() { self.color_clip().into_iter().collect() } else { self.sel.iter().cloned().collect() };
         for id in &ids {
             if let Some(c) = self.tlm().clip_mut(*id) {
-                c.grade = g.clone();
+                c.set_grade(g.clone());
             }
         }
         self.label("Speicher laden");
@@ -162,16 +162,13 @@ impl App {
     pub fn apply_grade_preset(&mut self, name: &str) {
         let node = builtin_presets().into_iter().find(|p| p.0 == name).map(|p| p.1).or_else(|| self.prefs.x.grade_presets.iter().find(|p| p.0 == name).map(|p| p.1.clone()));
         let Some(mut node) = node else { return };
-        let Some(cid) = self.color_clip() else {
-            self.notify("Kein Clip am Playhead");
+        let Some(g) = self.grade_mut() else {
+            self.notify(self.grade_missing());
             return;
         };
-        let mut idx = 0;
-        if let Some(c) = self.tlm().clip_mut(cid) {
-            node.label = format!("{:02} {}", c.grade.nodes.len() + 1, node.label);
-            c.grade.nodes.push(node);
-            idx = c.grade.nodes.len() - 1;
-        }
+        node.label = format!("{:02} {}", g.nodes.len() + 1, node.label);
+        g.nodes.push(node);
+        let idx = g.nodes.len() - 1;
         self.color.node = idx;
         self.label("Voreinstellung");
         self.notify(format!("Voreinstellung „{name}“ als neuer Node angefügt"));
@@ -188,16 +185,16 @@ impl App {
 
     /// printer lights: ch 0 r, 1 g, 2 b, 3 master; one point = 1/40 offset
     pub fn printer_light(&mut self, ch: u8, d: f32, step: f32) {
-        let Some(cid) = self.color_clip() else {
-            self.notify("Kein Clip am Playhead");
+        if self.grade_ref().is_none() {
+            self.notify(self.grade_missing());
             return;
-        };
+        }
         let ni = self.color.node;
         let delta = d * step * 0.025;
         let mut txt = String::new();
-        if let Some(n) = self.tlm().clip_mut(cid).and_then(|c| {
-            let i = ni.min(c.grade.nodes.len().saturating_sub(1));
-            c.grade.nodes.get_mut(i)
+        if let Some(n) = self.grade_mut().and_then(|g| {
+            let i = ni.min(g.nodes.len().saturating_sub(1));
+            g.nodes.get_mut(i)
         }) {
             match ch {
                 0 => n.offset.r += delta,
@@ -265,7 +262,7 @@ impl App {
         let name = c.name.clone();
         self.x.task = Some(BgTask::spawn(&format!("Render-Cache: {name}"), self.page, move |set, cancelled| {
             let r = crate::render::Renderer::new(&proj, w, h, opts);
-            let mut src = crate::render::ExportSources { decoders: Default::default(), images: Default::default(), w, h };
+            let mut src = crate::render::ExportSources::new(w, h);
             let mut out = vec![];
             let n = (b - a).max(1);
             for f in a..b {
@@ -286,6 +283,10 @@ impl App {
     pub fn start_tracker(&mut self, forward: bool) {
         if self.x.task.is_some() {
             self.notify("Es läuft bereits ein Hintergrundvorgang");
+            return;
+        }
+        if self.color.target != crate::grade_ui::GradeTarget::Clip {
+            self.notify("Masken lassen sich nur beim Bearbeiten eines Clips verfolgen (oben „Bearbeiten: Clip“)");
             return;
         }
         let Some(cid) = self.color_clip() else {
@@ -310,7 +311,7 @@ impl App {
             let (w, h) = (320usize, 180usize);
             let opts = crate::render::RenderOpts { only_clip: Some(cid), bypass_grades: true, ..Default::default() };
             let r = crate::render::Renderer::new(&proj, w, h, opts);
-            let mut src = crate::render::ExportSources { decoders: Default::default(), images: Default::default(), w, h };
+            let mut src = crate::render::ExportSources::new(w, h);
             let gray = |img: &crate::imgops::Img| -> Vec<f32> { img.px.iter().map(|p| p[0] * 0.3 + p[1] * 0.59 + p[2] * 0.11).collect() };
             let first = gray(&r.render(&tl, a, &mut src));
             let mut px = ((win.cx + base_off.0) * w as f32).clamp(12.0, w as f32 - 13.0);
@@ -631,7 +632,7 @@ impl App {
                     self.notify("Bitte zuerst einen Videoclip auswählen");
                     return;
                 };
-                let Some(f) = rfd::FileDialog::new().add_filter("Komposition", &["swcomp", "json"]).pick_file() else {
+                let Some(f) = crate::dlg::file().add_filter("Komposition", &["swcomp", "json"]).pick_file() else {
                     self.notify("Import abgebrochen");
                     return;
                 };
@@ -651,7 +652,7 @@ impl App {
                     self.notify("Bitte einen Videoclip auswählen");
                     return;
                 };
-                let Some(p) = rfd::FileDialog::new().add_filter("Komposition", &["swcomp"]).set_file_name(format!("{}.swcomp", c.name)).save_file() else {
+                let Some(p) = crate::dlg::file().add_filter("Komposition", &["swcomp"]).set_file_name(format!("{}.swcomp", c.name)).save_file() else {
                     self.notify("Export abgebrochen");
                     return;
                 };
@@ -669,7 +670,7 @@ impl App {
                     self.notify("Bitte einen Videoclip auswählen");
                     return;
                 };
-                let Some(dir) = rfd::FileDialog::new().set_title("Zielordner für die Bildfolge").pick_folder() else {
+                let Some(dir) = crate::dlg::file().set_title("Zielordner für die Bildfolge").pick_folder() else {
                     self.notify("Abgebrochen");
                     return;
                 };
@@ -680,7 +681,7 @@ impl App {
                 self.x.task = Some(BgTask::spawn(&format!("Bildfolge: {}", c.name), self.page, move |set, cancelled| {
                     let opts = crate::render::RenderOpts { only_clip: Some(c.id), ..Default::default() };
                     let r = crate::render::Renderer::new(&proj, w, h, opts);
-                    let mut src = crate::render::ExportSources { decoders: Default::default(), images: Default::default(), w, h };
+                    let mut src = crate::render::ExportSources::new(w, h);
                     let n = c.duration.max(1);
                     for (i, f) in (c.start..c.end()).enumerate() {
                         if cancelled() {
@@ -699,14 +700,13 @@ impl App {
                 }));
             }
             // ------------------------------------------------ Farbe
-            Action::RenameNode => match self.color_clip() {
-                Some(cid) => {
-                    let ni = self.color.node;
-                    let l = self.tl().clip(cid).and_then(|c| c.grade.nodes.get(ni)).map(|n| n.label.clone()).unwrap_or_default();
-                    self.dialog = Some(Dialog::Rename { what: RenameTarget::GradeNode(cid, ni), text: l });
+            Action::RenameNode => {
+                let ni = self.color.node;
+                match self.grade_ref().and_then(|g| g.nodes.get(ni)).map(|n| n.label.clone()) {
+                    Some(l) => self.dialog = Some(Dialog::Rename { what: RenameTarget::GradeNode(0, ni), text: l }),
+                    None => self.notify(self.grade_missing()),
                 }
-                None => self.notify("Kein Clip am Playhead"),
-            },
+            }
             Action::ResetGradesKeepNodes => {
                 let ids: Vec<Id> = if self.sel.is_empty() { self.color_clip().into_iter().collect() } else { self.sel.iter().cloned().collect() };
                 for id in &ids {
@@ -726,7 +726,7 @@ impl App {
                 let mut n = 0;
                 for t in tl.video.iter_mut() {
                     for c in t.clips.iter_mut() {
-                        c.grade = Grade::default();
+                        c.set_grade(Grade::default());
                         n += 1;
                     }
                 }
@@ -766,7 +766,7 @@ impl App {
                 for id in &ids {
                     if let Some(c) = self.tlm().clip_mut(*id) {
                         match a {
-                            Action::ApplyStill => c.grade = st.grade.clone(),
+                            Action::ApplyStill => c.set_grade(st.grade.clone()),
                             Action::ApplyStillNode => {
                                 let src = st.grade.nodes.get(ni).or(st.grade.nodes.first()).cloned().unwrap_or_else(|| GradeNode::new("01"));
                                 let i = ni.min(c.grade.nodes.len().saturating_sub(1));
@@ -822,7 +822,7 @@ impl App {
                 match self.x.orig_grades.get(&cid).cloned() {
                     Some(g) => {
                         if let Some(c) = self.tlm().clip_mut(cid) {
-                            c.grade = g;
+                            c.set_grade(g);
                         }
                         self.color.node = 0;
                         self.label("Zurück zum ersten Stand");
@@ -838,7 +838,7 @@ impl App {
                     Some(pos) if pos >= 2 => {
                         let g = list[pos - 2].1.clone();
                         if let Some(c) = self.tlm().clip_mut(id) {
-                            c.grade = g;
+                            c.set_grade(g);
                         }
                         self.label("Grade übernehmen");
                         self.notify("Grading vom vorletzten Clip angewendet");
@@ -885,6 +885,10 @@ impl App {
             }
             Action::TrackForward => self.start_tracker(true),
             Action::TrackBackward => self.start_tracker(false),
+            Action::AiMaskPerson => self.ai_person(),
+            Action::AiMaskObject => self.ai_pick(),
+            Action::AiMaskCompute => self.ai_compute(),
+            Action::AiMaskClear => self.ai_clear(),
             Action::TrackClear => {
                 let Some(cid) = self.color_clip() else { return };
                 let ni = self.color.node;
@@ -1050,7 +1054,7 @@ impl App {
             }
             Action::RemoteRendering => self.x.dlg = Some(XDialog::RemoteRender { folder: String::new() }),
             Action::DisplayLutFile => {
-                if let Some(f) = rfd::FileDialog::new().add_filter("3D-LUT", &["cube"]).pick_file() {
+                if let Some(f) = crate::dlg::file().add_filter("3D-LUT", &["cube"]).pick_file() {
                     let p = f.to_string_lossy().to_string();
                     match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| crate::color::Lut3d::parse(&t)) {
                         Ok(_) => {
@@ -1072,7 +1076,7 @@ impl App {
                 if !ex.exists() {
                     let _ = std::fs::write(&ex, "# Jede Zeile ist ein Befehl (Name wie im Menü)\n# Zeilen mit # sind Kommentare\nLeere Spuren löschen\nAlle Lücken schließen\nGanze Timeline anzeigen\nProjekt speichern\n");
                 }
-                let _ = std::process::Command::new("explorer").arg(&d).spawn();
+                let _ = !crate::dlg::headless() && std::process::Command::new("explorer").arg(&d).spawn().is_ok();
                 self.notify(format!("Skriptordner geöffnet: {}", d.display()));
             }
             Action::WatchFolder => self.x.dlg = Some(XDialog::Watch { folder: self.prefs.x.watch_folder.clone().unwrap_or_default() }),

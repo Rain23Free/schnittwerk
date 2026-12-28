@@ -2,6 +2,8 @@
 //! Schnittwerk – video editing, color, effects, audio and delivery.
 
 mod actions;
+mod ai_mask;
+mod ai_ui;
 mod cmd_more;
 mod cmd_view;
 mod extras;
@@ -10,8 +12,27 @@ mod menus;
 mod page_photo;
 mod app;
 mod audio;
+mod audiofx;
 mod color;
 mod color_match;
+mod colorspace;
+mod dlg;
+mod dng;
+mod scene3d;
+mod scene_ui;
+mod gpu;
+mod grade_ui;
+mod interchange;
+mod more_ui;
+mod speech;
+#[cfg(test)]
+mod selftest;
+#[cfg(test)]
+mod selftest_plugins;
+#[cfg(test)]
+mod selftest_color;
+mod flow;
+mod titles;
 mod commands;
 mod dialogs;
 mod edit_ops;
@@ -20,6 +41,17 @@ mod imgops;
 mod media;
 mod model;
 mod multicam;
+mod team;
+mod report;
+mod service_ui;
+mod setup;
+mod update;
+mod tie;
+mod vst;
+mod vst_ui;
+mod ofx;
+mod ofx_host;
+mod ofx_ui;
 mod pages_audio;
 mod pages_color;
 mod pages_edit;
@@ -36,6 +68,17 @@ use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() > 2 && args[1] == "--ofx-host" {
+        ofx_host::run(&args[2]);
+        return Ok(());
+    }
+    if args.len() > 2 && (args[1] == "--vst" || args[1] == "--vst-list") {
+        vst::host(&args[2], (args[1] == "--vst").then(|| args.get(3).map_or("", |c| c.as_str())));
+        return Ok(());
+    }
+    if setup::run(&args) {
+        return Ok(());
+    }
     let mut screenshot: Option<PathBuf> = None;
     let mut open: Option<PathBuf> = None;
     let mut page_arg: Option<String> = None;
@@ -46,6 +89,7 @@ fn main() -> eframe::Result<()> {
     let mut srt: Option<PathBuf> = None;
     let mut burn_tc = false;
     let mut show_menu: Option<usize> = None;
+    let mut tab: Option<usize> = None;
     let mut start_actions: Vec<String> = vec![];
     let mut i = 1;
     while i < args.len() {
@@ -56,6 +100,12 @@ fn main() -> eframe::Result<()> {
         }
         if args[i] == "--page" && i + 1 < args.len() {
             page_arg = Some(args[i + 1].to_lowercase());
+            i += 2;
+            continue;
+        }
+        // test aid: which tab of the page is shown
+        if args[i] == "--tab" && i + 1 < args.len() {
+            tab = args[i + 1].parse::<usize>().ok();
             i += 2;
             continue;
         }
@@ -112,7 +162,13 @@ fn main() -> eframe::Result<()> {
     if let Some(out) = render_out {
         std::process::exit(headless_render(open, inputs, out, multicam, cuts, srt, burn_tc));
     }
-    let mut vp = egui::ViewportBuilder::default().with_inner_size([1600.0, 920.0]).with_min_inner_size([1000.0, 600.0]).with_title("Schnittwerk");
+    let (size, place) = if screenshot.is_some() { ([1600.0, 920.0], None) } else { start_place() };
+    let mut vp = egui::ViewportBuilder::default().with_inner_size(size).with_min_inner_size([1000.0, 600.0]).with_title("Schnittwerk").with_icon(symbol());
+    if let Some(p) = place {
+        vp = vp.with_position(p);
+    }
+    let watched = screenshot.is_none();
+    let crash = if watched { report::begin() } else { None };
     if screenshot.is_some() {
         vp = vp.with_active(false);
         #[cfg(windows)]
@@ -129,12 +185,18 @@ fn main() -> eframe::Result<()> {
             b.with_activate_ignoring_other_apps(false);
         }));
     }
-    options.run_and_return = false;
-    eframe::run_native(
+    // after the window has closed the end of the run is noted (report::end)
+    options.run_and_return = true;
+    let end = eframe::run_native(
         "Schnittwerk",
         options,
         Box::new(move |cc| {
-            let mut app = app::App::new(cc, screenshot);
+            let mut app = app::App::new(&cc.egui_ctx, screenshot);
+            if let Some(t) = tab {
+                app.inspector_tab = t;
+                app.color.palette = t;
+                app.deliver_tab = t;
+            }
             if let Some(p) = page_arg.as_deref() {
                 app.page = match p {
                     "medien" => app::Page::Media,
@@ -161,6 +223,11 @@ fn main() -> eframe::Result<()> {
             }
             // test aids: open a menu / run actions by name at start
             app.x.show_menu = show_menu;
+            app.x.service.crash_hint = crash.is_some();
+            app.x.service.crash = crash;
+            if watched {
+                gpu::set_enabled(!app.prefs.x.gpu_off);
+            }
             for n in &start_actions {
                 if let Some(a) = actions::Action::ALL.iter().find(|a| format!("{a:?}").eq_ignore_ascii_case(n)) {
                     app.queue.push(*a);
@@ -168,8 +235,46 @@ fn main() -> eframe::Result<()> {
             }
             Ok(Box::new(app))
         }),
-    )
+    );
+    if watched {
+        report::end();
+    }
+    if let Err(e) = &end {
+        tell_plain(&format!("Das Fenster von Schnittwerk ließ sich nicht öffnen.\n\nMeist hilft ein aktueller Treiber der Grafikkarte (OpenGL wird gebraucht).\n\nMeldung: {e}"));
+    }
+    end
 }
+
+/// The program's picture for windows and the task bar.
+pub fn symbol() -> egui::IconData {
+    let i = image::load_from_memory(include_bytes!("../assets/schnittwerk.png")).map(|i| i.to_rgba8()).unwrap_or_default();
+    egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() }
+}
+
+#[cfg(windows)]
+fn plain(text: &str, kind: u32) -> i32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(w: isize, text: *const u16, title: *const u16, kind: u32) -> i32;
+    }
+    let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // SAFETY: both texts end in 0 and live through the call.
+    unsafe { MessageBoxW(0, w(text).as_ptr(), w("Schnittwerk").as_ptr(), kind) }
+}
+#[cfg(not(windows))]
+fn plain(text: &str, _: u32) -> i32 {
+    eprintln!("{text}");
+    0
+}
+/// A plain message of the system, for when there is no window of our own.
+pub fn tell_plain(text: &str) {
+    plain(text, 0x40);
+}
+/// The same as a question; true = yes.
+pub fn ask_plain(text: &str) -> bool {
+    plain(text, 0x24) == 6
+}
+
 
 /// Renders a project (or the example project plus the given media files, appended
 /// to the timeline) into `out` without opening a window. Prints progress lines.
@@ -187,6 +292,8 @@ fn headless_render(open: Option<PathBuf>, inputs: Vec<PathBuf>, out: PathBuf, mu
         None if multicam => {
             model::Project::new("Mehrkamera-Test")
         }
+        // only the given files; without any the demo timeline
+        None if !inputs.is_empty() => model::Project::new("Ausgabe"),
         None => app::demo_project(),
     };
     if multicam {
@@ -311,4 +418,25 @@ fn headless_render(open: Option<PathBuf>, inputs: Vec<PathBuf>, out: PathBuf, mu
             return 0;
         }
     }
+}
+
+/// Size and place of the window at the start: in the middle of what the taskbar leaves free.
+fn start_place() -> ([f32; 2], Option<[f32; 2]>) {
+    let want = [1600.0f32, 920.0];
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SystemParametersInfoW(action: u32, param: u32, data: *mut std::ffi::c_void, flags: u32) -> i32;
+        }
+        let mut r = [0i32; 4];
+        // asked before the window library announces itself as scale-aware: the answer is in unscaled points
+        if unsafe { SystemParametersInfoW(0x30, 0, r.as_mut_ptr().cast(), 0) } != 0 && r[2] > r[0] && r[3] > r[1] {
+            let (w, h) = ((r[2] - r[0]) as f32, (r[3] - r[1]) as f32);
+            // frame and title bar
+            let size = [want[0].min(w - 16.0), want[1].min(h - 40.0)];
+            return (size, Some([r[0] as f32 + (w - size[0] - 16.0) / 2.0, r[1] as f32 + (h - size[1] - 40.0) / 2.0]));
+        }
+    }
+    (want, None)
 }

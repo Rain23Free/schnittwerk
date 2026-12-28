@@ -368,6 +368,7 @@ let mut out_sel = vec![];
         created: now_string(),
         subtitles: vec![],
         sub_style: SubStyle::default(),
+        ext: Default::default(),
         blanking: 0.0,
     };
     let mut angle = 0;
@@ -447,12 +448,14 @@ impl App {
     pub fn decompose_clips(&mut self) {
         let fps = self.fps();
         let tl = self.tl().clone();
-        let targets: Vec<(usize, Clip)> = tl
+        let targets: Vec<(usize, bool, Clip)> = tl
             .video
             .iter()
             .enumerate()
-            .flat_map(|(ti, t)| t.clips.iter().map(move |c| (ti, c.clone())))
-            .filter(|(_, c)| self.sel.contains(&c.id) && self.project.media(c.media).is_some_and(|m| m.kind == MediaKind::Compound))
+            .map(|(i, t)| (i, false, t))
+            .chain(tl.audio.iter().enumerate().map(|(i, t)| (i, true, t)))
+            .flat_map(|(ti, au, t)| t.clips.iter().map(move |c| (ti, au, c.clone())))
+            .filter(|(_, _, c)| self.sel.contains(&c.id) && self.project.media(c.media).is_some_and(|m| m.kind == MediaKind::Compound))
             .collect();
         if targets.is_empty() {
             self.notify("Bitte einen zusammengesetzten Clip oder Mehrkamera-Clip auswählen");
@@ -460,7 +463,7 @@ impl App {
         }
         let mut n = 0;
         let mut new_sel = vec![];
-        for (ti, c) in targets {
+        for (ti, audio, c) in targets {
             let Some(m) = self.project.media(c.media).cloned() else { continue };
             let Some(sub) = m.compound_timeline.and_then(|id| self.project.timelines.iter().find(|t| t.id == id)).cloned() else { continue };
             if (c.speed - 1.0).abs() > 1e-6 || c.reverse || c.freeze {
@@ -469,7 +472,9 @@ impl App {
             }
             let off = c.start - (c.source_in * fps).round() as i64;
             let (a, b) = (c.start, c.end());
-            let tracks: Vec<(usize, &Track)> = if m.multicam { sub.video.get(c.angle).map(|t| vec![(0usize, t)]).unwrap_or_default() } else { sub.video.iter().enumerate().collect() };
+            let tracks: Vec<(usize, &Track)> = if audio {
+                sub.audio.iter().enumerate().collect()
+            } else if m.multicam { sub.video.get(c.angle).map(|t| vec![(0usize, t)]).unwrap_or_default() } else { sub.video.iter().enumerate().collect() };
             let mut pieces: Vec<(usize, Clip)> = vec![];
             for (k, t) in tracks {
                 for sc in &t.clips {
@@ -490,7 +495,7 @@ impl App {
                     x.link = c.link;
                     // the outer clip's grade/transform win if they were changed
                     if !c.grade.is_identity() {
-                        x.grade = c.grade.clone();
+                        x.set_grade(c.grade.clone());
                     }
                     if !c.transform.is_identity() {
                         x.transform = c.transform.clone();
@@ -502,6 +507,16 @@ impl App {
             gone.insert(c.id);
             edit_ops::delete_clips(self.tlm(), &gone, false);
             for (t, x) in pieces {
+                if audio {
+                    while self.tl().audio.len() <= t {
+                        let id = self.project.id();
+                        let len = self.tl().audio.len();
+                        self.tlm().audio.push(Track::new(id, TrackKind::Audio, len));
+                    }
+                    new_sel.push(x.id);
+                    self.tlm().audio[t].clips.push(x);
+                    continue;
+                }
                 while self.tl().video.len() <= t {
                     let id = self.project.id();
                     let len = self.tl().video.len();

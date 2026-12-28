@@ -290,7 +290,7 @@ impl App {
                     ui.label("Quelle");
                     ui.add(egui::TextEdit::singleline(&mut cu.src).desired_width(320.0).hint_text("z. B. die Speicherkarte E:\\"));
                     if ui.button("Wählen …").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().set_title("Quelle wählen").pick_folder() {
+                        if let Some(p) = crate::dlg::file().set_title("Quelle wählen").pick_folder() {
                             cu.src = p.to_string_lossy().to_string();
                         }
                     }
@@ -302,7 +302,7 @@ impl App {
                         ui.add(egui::TextEdit::singleline(d).desired_width(320.0).hint_text("Ordner auf der Arbeits- oder Sicherungsplatte"));
                         ui.horizontal(|ui| {
                             if ui.button("Wählen …").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().set_title("Ziel wählen").pick_folder() {
+                                if let Some(p) = crate::dlg::file().set_title("Ziel wählen").pick_folder() {
                                     *d = p.to_string_lossy().to_string();
                                 }
                             }
@@ -317,7 +317,7 @@ impl App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("＋ Weiteres Ziel").clicked() {
+                    if ui.button("+ Weiteres Ziel").clicked() {
                         cu.dests.push(String::new());
                     }
                     ui.checkbox(&mut cu.verify, "Kopien prüfen (Prüfsumme)");

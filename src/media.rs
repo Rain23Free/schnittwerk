@@ -1,6 +1,6 @@
 //! Media access through the system's FFmpeg: probing, frame decoding (streaming,
 //! one worker per clip), thumbnails and audio decoding.
-use crate::model::{Id, MediaItem, MediaKind};
+use crate::model::{MediaExt, RawDev, Id, MediaItem, MediaKind};
 use std::collections::HashMap;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -12,12 +12,72 @@ pub struct Frame {
     pub w: usize,
     pub h: usize,
     pub rgba: Vec<u8>,
+    /// 16 bit version for material with more than 8 bits (empty = none)
+    pub deep: Vec<u16>,
 }
 
 impl Frame {
     pub fn new(w: usize, h: usize) -> Self {
-        Frame { w, h, rgba: vec![0; w * h * 4] }
+        Frame { w, h, rgba: vec![0; w * h * 4], deep: vec![] }
     }
+    pub fn of16(w: usize, h: usize, deep: Vec<u16>) -> Self {
+        let rgba = deep.iter().map(|v| ((*v as u32 * 255 + 32767) / 65535) as u8).collect();
+        Frame { w, h, rgba, deep }
+    }
+    fn from16(w: usize, h: usize, bytes: &[u8]) -> Self {
+        let deep: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let rgba = deep.iter().map(|v| ((*v as u32 * 255 + 32767) / 65535) as u8).collect();
+        Frame { w, h, rgba, deep }
+    }
+}
+
+/// how the colours of a file are stored
+#[derive(Clone, Debug, Default)]
+pub struct ColorTags {
+    /// swscale name of the YUV matrix ("" for RGB material)
+    pub matrix: &'static str,
+    pub full: bool,
+    pub deep: bool,
+}
+
+/// colour matrix, range and bit depth of a file. Untagged material follows the usual
+/// convention: HD and larger is BT.709, SD is BT.601.
+pub fn color_tags(path: &str) -> ColorTags {
+    static C: std::sync::OnceLock<Mutex<HashMap<String, ColorTags>>> = std::sync::OnceLock::new();
+    let c = C.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(t) = c.lock().unwrap().get(path) {
+        return t.clone();
+    }
+    let out = ffmpeg_cmd("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height,color_space,color_range,pix_fmt", "-of", "json", path])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let v: serde_json::Value = out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+    let s = &v["streams"][0];
+    let t = tags_of(s["color_space"].as_str().unwrap_or(""), s["color_range"].as_str().unwrap_or(""), s["pix_fmt"].as_str().unwrap_or(""), s["height"].as_u64().unwrap_or(1080));
+    if !s.is_null() {
+        c.lock().unwrap().insert(path.to_string(), t.clone());
+    }
+    t
+}
+
+fn tags_of(space: &str, range: &str, pix: &str, height: u64) -> ColorTags {
+    let rgb = pix.starts_with("rgb") || pix.starts_with("bgr") || pix.starts_with("gbr") || pix.starts_with("argb") || pix.starts_with("abgr") || pix.starts_with("pal") || pix.starts_with("gray") || pix.starts_with("0rgb");
+    let matrix = if rgb {
+        ""
+    } else {
+        match space {
+            "bt709" => "bt709",
+            "bt2020nc" | "bt2020c" => "bt2020",
+            "smpte170m" | "bt470bg" | "fcc" => "smpte170m",
+            "smpte240m" => "smpte240m",
+            _ if height >= 720 => "bt709",
+            _ => "smpte170m",
+        }
+    };
+    let deep = ["10", "12", "14", "16", "f32", "p010", "p210", "48", "64"].iter().any(|d| pix.contains(d)) && !pix.starts_with("yuv410") && !pix.contains("nv16") && pix != "nv12" && pix != "nv21";
+    ColorTags { matrix, full: range == "pc" || pix.starts_with("yuvj"), deep }
 }
 
 pub fn ffmpeg_cmd(name: &str) -> Command {
@@ -44,7 +104,7 @@ pub const VIDEO_EXT: &[&str] = &[
     "mp4", "mov", "mxf", "mkv", "avi", "m4v", "mts", "m2ts", "webm", "wmv", "mpg", "mpeg", "3gp", "braw", "r3d", "dv",
 ];
 pub const AUDIO_EXT: &[&str] = &["wav", "mp3", "aac", "m4a", "flac", "ogg", "aif", "aiff", "wma", "opus"];
-pub const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "webp", "exr", "dpx"];
+pub const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "webp", "exr", "dpx", "dng"];
 
 pub fn ext_of(path: &str) -> String {
     std::path::Path::new(path)
@@ -101,6 +161,25 @@ pub fn probe(path: &str) -> Result<MediaItem, String> {
         multicam: false,
         proxy: None,
     };
+    if ext == "dng" {
+        let h = crate::dng::head(path).map_err(|e| format!("{}: {e}", m.name))?;
+        m.ext.raw = Some(RawDev::default());
+        (m.width, m.height, m.has_video) = (h.w, h.h, true);
+        m.codec = if h.camera.is_empty() { "RAW (DNG)".into() } else { format!("RAW (DNG) · {}", h.camera) };
+        let seq = if h.fps.is_some() { crate::dng::sequence(path).len() } else { 1 };
+        if let (Some(f), true) = (h.fps, seq > 1) {
+            m.fps = f;
+            m.duration = seq as f64 / f;
+            m.name = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches(['_', '-', '.', ' ']).to_string()).filter(|s| !s.is_empty()).unwrap_or(m.name);
+        } else {
+            m.kind = MediaKind::Image;
+            m.duration = 5.0;
+        }
+        return Ok(m);
+    }
+    if ext == "braw" || ext == "r3d" {
+        return Err(format!("{}: {} lässt sich nur mit der Software des Kameraherstellers lesen. Bitte dort als CinemaDNG oder ProRes ausgeben.", m.name, if ext == "braw" { "Blackmagic RAW" } else { "REDCODE RAW" }));
+    }
     if IMAGE_EXT.contains(&ext.as_str()) && ext != "exr" && ext != "dpx" {
         if let Ok((w, h)) = image::image_dimensions(path) {
             m.kind = MediaKind::Image;
@@ -171,8 +250,34 @@ pub fn probe(path: &str) -> Result<MediaItem, String> {
     Ok(m)
 }
 
+/// picture of a medium; sensor data is developed with its settings
+pub fn load_image_of(m: &MediaItem, max_w: usize) -> Option<Frame> {
+    match &m.ext.raw {
+        Some(r) => {
+            let d = crate::dng::read(&m.path).ok()?;
+            let (w, h) = (m.width.max(1) as usize, m.height.max(1) as usize);
+            let (tw, th) = if w > max_w { (max_w, (h * max_w / w).max(1)) } else { (w, h) };
+            Some(d.develop(r, tw, th))
+        }
+        None => load_image(&m.path, max_w),
+    }
+}
 pub fn load_image(path: &str, max_w: usize) -> Option<Frame> {
-    let img = image::open(path).ok()?;
+    if ext_of(path) == "dng" {
+        // finished picture for the photo page
+        let h = crate::dng::head(path).ok()?;
+        let m = MediaItem { path: path.into(), width: h.w, height: h.h, ext: MediaExt { raw: Some(RawDev::default()), ..Default::default() }, ..MediaItem::blank("", MediaKind::Image) };
+        let mut f = load_image_of(&m, max_w)?;
+        let t = crate::colorspace::Transform::input(9)?;
+        for p in f.deep.chunks_exact_mut(4) {
+            let c = t.apply([p[0], p[1], p[2]].map(|v| v as f32 / 65535.0));
+            for k in 0..3 {
+                p[k] = (c[k].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+            }
+        }
+        return Some(Frame::of16(f.w, f.h, f.deep));
+    }
+    let Ok(img) = image::open(path) else { return load_image_ffmpeg(path, max_w) };
     let img = if img.width() as usize > max_w {
         let h = (img.height() as f64 * max_w as f64 / img.width() as f64).round() as u32;
         img.resize_exact(max_w as u32, h.max(1), image::imageops::FilterType::Triangle)
@@ -180,7 +285,35 @@ pub fn load_image(path: &str, max_w: usize) -> Option<Frame> {
         img
     };
     let rgba = img.to_rgba8();
-    Some(Frame { w: rgba.width() as usize, h: rgba.height() as usize, rgba: rgba.into_raw() })
+    Some(Frame { w: rgba.width() as usize, h: rgba.height() as usize, rgba: rgba.into_raw(), deep: vec![] })
+}
+
+/// pictures the image library cannot read (EXR, DPX, WebP …): FFmpeg, 16 bit
+fn load_image_ffmpeg(path: &str, max_w: usize) -> Option<Frame> {
+    let out = ffmpeg_cmd("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", path])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let t = String::from_utf8_lossy(&out.stdout).trim().trim_end_matches(',').to_string();
+    let (w, h) = t.split_once(',')?;
+    let (w, h): (usize, usize) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    let (dw, dh) = if w > max_w { (max_w, (h * max_w / w).max(1)) } else { (w, h) };
+    // EXR holds linear light
+    let trc: &[&str] = if ext_of(path) == "exr" { &["-apply_trc", "iec61966_2_1"] } else { &[] };
+    let out = ffmpeg_cmd("ffmpeg")
+        .args(["-v", "quiet", "-nostdin"])
+        .args(trc)
+        .args(["-i", path, "-frames:v", "1", "-vf", &format!("scale={dw}:{dh}:flags=area"), "-pix_fmt", "rgba64le", "-f", "rawvideo", "-"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if out.stdout.len() < dw * dh * 8 {
+        return None;
+    }
+    Some(Frame::from16(dw, dh, &out.stdout[..dw * dh * 8]))
 }
 
 /// Compute an even decode size that fits (src_w, src_h) inside max_w x max_h
@@ -194,35 +327,77 @@ pub fn fit_size(src_w: u32, src_h: u32, max_w: usize, max_h: usize) -> (usize, u
     (w, h)
 }
 
-/// Sequential decoder that keeps an ffmpeg process open and only restarts on seeks.
-pub struct StreamDecoder {
+/// what to decode and how
+#[derive(Clone, Debug)]
+pub struct DecodeSpec {
     pub path: String,
     pub w: usize,
     pub h: usize,
     pub fps: f64,
+    /// 0 = from the file, 1 = BT.601, 2 = BT.709, 3 = BT.2020
+    pub matrix: u8,
+    pub full_range: bool,
+    /// 16 bit frames if the file has more than 8 bits
+    pub deep: bool,
+    pub raw: Option<RawDev>,
+}
+impl DecodeSpec {
+    pub fn new(m: &MediaItem, w: usize, h: usize) -> Self {
+        DecodeSpec { path: m.path.clone(), w, h, fps: if m.fps > 0.0 { m.fps } else { 25.0 }, matrix: m.ext.matrix, full_range: m.ext.full_range, deep: false, raw: m.ext.raw.clone() }
+    }
+}
+
+/// Sequential decoder that keeps an ffmpeg process open and only restarts on seeks.
+/// Frames are numbered at a constant rate, also for files with a variable frame rate.
+pub struct StreamDecoder {
+    pub spec: DecodeSpec,
     child: Option<Child>,
-    next_t: f64,
-    last: Option<(f64, Arc<Frame>)>,
+    deep: bool,
+    /// number of the frame the process delivers next
+    next: i64,
+    recent: std::collections::VecDeque<(i64, Arc<Frame>)>,
+    keep: usize,
+    /// pictures of a RAW recording
+    files: Vec<std::path::PathBuf>,
 }
 
 impl StreamDecoder {
-    pub fn new(path: &str, w: usize, h: usize, fps: f64) -> Self {
-        StreamDecoder { path: path.into(), w, h, fps: if fps > 0.0 { fps } else { 25.0 }, child: None, next_t: 0.0, last: None }
+    pub fn new(spec: DecodeSpec) -> Self {
+        StreamDecoder { spec, child: None, deep: false, next: 0, recent: Default::default(), keep: 4, files: vec![] }
     }
-    fn start(&mut self, t: f64) {
+    fn start(&mut self, i: i64) {
         self.stop();
-        let t = t.max(0.0);
-        let child = ffmpeg_cmd("ffmpeg")
-            .args(["-v", "quiet", "-nostdin", "-ss", &format!("{:.4}", t), "-i", &self.path, "-an", "-sn", "-dn", "-vf"])
-            .arg(format!("scale={}:{}:flags=bilinear", self.w, self.h))
-            .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+        let i = i.max(0);
+        let s = &self.spec;
+        let tags = color_tags(&s.path);
+        let matrix = match s.matrix {
+            1 => "smpte170m",
+            2 => "bt709",
+            3 => "bt2020",
+            _ => tags.matrix,
+        };
+        self.deep = s.deep && tags.deep;
+        let mut vf = format!("fps={},scale={}:{}:flags=bilinear+accurate_rnd+full_chroma_int", s.fps, s.w, s.h);
+        if !matrix.is_empty() && !tags.matrix.is_empty() {
+            vf += &format!(":in_color_matrix={matrix}:in_range={}", if s.full_range || tags.full { "full" } else { "limited" });
+        }
+        // a quarter frame early, so that rounding never skips the wanted frame
+        let t = ((i as f64 - 0.25) / s.fps).max(0.0);
+        let mut c = ffmpeg_cmd("ffmpeg");
+        c.args(["-v", "quiet", "-nostdin"]);
+        if i > 0 {
+            c.args(["-ss", &format!("{t:.6}")]);
+        }
+        let child = c
+            .args(["-i", &s.path, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", &vf])
+            .args(["-pix_fmt", if self.deep { "rgba64le" } else { "rgba" }, "-f", "rawvideo", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .ok();
         self.child = child;
-        self.next_t = t;
+        self.next = i;
     }
     pub fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
@@ -230,8 +405,9 @@ impl StreamDecoder {
             let _ = c.wait();
         }
     }
-    fn read_one(&mut self) -> Option<Arc<Frame>> {
-        let size = self.w * self.h * 4;
+    fn read_one(&mut self) -> Option<(i64, Arc<Frame>)> {
+        let (w, h) = (self.spec.w, self.spec.h);
+        let size = w * h * if self.deep { 8 } else { 4 };
         let child = self.child.as_mut()?;
         let out = child.stdout.as_mut()?;
         let mut buf = vec![0u8; size];
@@ -239,49 +415,82 @@ impl StreamDecoder {
             self.stop();
             return None;
         }
-        let f = Arc::new(Frame { w: self.w, h: self.h, rgba: buf });
-        let t = self.next_t;
-        self.next_t += 1.0 / self.fps;
-        self.last = Some((t, f.clone()));
-        Some(f)
+        let f = Arc::new(if self.deep { Frame::from16(w, h, &buf) } else { Frame { w, h, rgba: buf, deep: vec![] } });
+        let i = self.next;
+        self.next += 1;
+        self.recent.push_back((i, f.clone()));
+        while self.recent.len() > self.keep {
+            self.recent.pop_front();
+        }
+        Some((i, f))
+    }
+    /// number of the frame that shows time t (seconds in source)
+    pub fn index(&self, t: f64) -> i64 {
+        (t * self.spec.fps + 1e-3).floor().max(0.0) as i64
     }
     /// Get the frame showing time t (seconds in source)
+    /// develops picture `i` of a RAW recording
+    fn raw_at(&mut self, i: i64) -> Option<(i64, Arc<Frame>)> {
+        let r = self.spec.raw.clone()?;
+        if self.files.is_empty() {
+            self.files = crate::dng::sequence(&self.spec.path);
+        }
+        let i = i.clamp(0, self.files.len() as i64 - 1);
+        if let Some(f) = self.recent.iter().find(|f| f.0 == i) {
+            return Some(f.clone());
+        }
+        // damaged picture: the one before stays
+        let f = match crate::dng::read(&self.files[i as usize].to_string_lossy()) {
+            Ok(d) => Arc::new(d.develop(&r, self.spec.w, self.spec.h)),
+            Err(_) => self.recent.back()?.1.clone(),
+        };
+        self.recent.push_back((i, f.clone()));
+        while self.recent.len() > 4 {
+            self.recent.pop_front();
+        }
+        self.next = i + 1;
+        Some((i, f))
+    }
     pub fn frame_at(&mut self, t: f64) -> Option<Arc<Frame>> {
-        let fd = 1.0 / self.fps;
-        if let Some((lt, f)) = &self.last {
-            if (t - lt) >= -fd * 0.5 && (t - lt) < fd * 0.5 {
-                return Some(f.clone());
-            }
+        let want = self.index(t);
+        if self.spec.raw.is_some() {
+            return self.raw_at(want).map(|f| f.1);
         }
-        let ahead = t - self.next_t;
-        if self.child.is_none() || ahead < -fd * 0.5 || ahead > 2.0 {
-            self.start(t);
+        if let Some((_, f)) = self.recent.iter().find(|(i, _)| *i == want) {
+            return Some(f.clone());
         }
-        let mut guard = 0;
+        if self.child.is_none() || want < self.next || (want - self.next) as f64 > 2.0 * self.spec.fps {
+            // going backwards: read a whole block, the frames before it are needed next
+            let back = self.recent.front().is_some_and(|(i, _)| want < *i && *i - want < 4);
+            self.keep = if back { 14 } else { 4 };
+            self.recent.clear();
+            self.start(if back { want - 11 } else { want });
+        }
         loop {
-            let f = self.read_one();
-            match f {
+            match self.read_one() {
+                Some((i, f)) if i >= want => return Some(f),
+                Some(_) => {}
+                // end of the file: hold the last picture
                 None => {
-                    return self.last.as_ref().map(|l| l.1.clone());
-                }
-                Some(f) => {
-                    let lt = self.next_t - fd;
-                    if t - lt < fd * 0.5 {
-                        return Some(f);
+                    if self.recent.is_empty() && want > 0 {
+                        self.start(want.saturating_sub(self.spec.fps.ceil() as i64));
+                        while self.read_one().is_some() {}
                     }
+                    return self.recent.back().map(|l| l.1.clone());
                 }
-            }
-            guard += 1;
-            if guard > 200 {
-                return self.last.as_ref().map(|l| l.1.clone());
             }
         }
     }
-    /// read the next frame in sequence (for prefetch), returns its time
-    pub fn prefetch_next(&mut self) -> Option<(f64, Arc<Frame>)> {
+    /// read the next frame in sequence (for prefetch), returns its number
+    pub fn prefetch_next(&mut self) -> Option<(i64, Arc<Frame>)> {
+        if self.spec.raw.is_some() {
+            if self.files.is_empty() || self.next >= self.files.len() as i64 {
+                return None;
+            }
+            return self.raw_at(self.next);
+        }
         self.child.as_ref()?;
-        let t = self.next_t;
-        self.read_one().map(|f| (t, f))
+        self.read_one()
     }
 }
 
@@ -328,7 +537,7 @@ impl FrameService {
         if let Some(f) = map.get(&m.id) {
             return f.clone();
         }
-        let f = load_image(&m.path, 3840).map(Arc::new);
+        let f = load_image_of(m, 3840).map(Arc::new);
         map.insert(m.id, f.clone());
         f
     }
@@ -336,7 +545,7 @@ impl FrameService {
     /// Non-blocking: returns the closest available frame and asks the worker for the exact one.
     pub fn frame(&self, key: StreamKey, m: &MediaItem, t: f64, max_h: usize) -> (Option<Arc<Frame>>, bool) {
         let fps = if m.fps > 0.0 { m.fps } else { 25.0 };
-        let idx = (t * fps + 1e-6).floor() as i64;
+        let idx = (t * fps + 1e-3).floor() as i64;
         let shared = {
             let mut w = self.workers.lock().unwrap();
             w.entry(key)
@@ -349,7 +558,9 @@ impl FrameService {
                         quit: Mutex::new(false),
                     });
                     let (dw, dh) = fit_size(m.width, m.height, key.w, max_h);
-                    spawn_worker(s.clone(), m.path.clone(), dw, dh, fps);
+                    let mut spec = DecodeSpec::new(m, dw, dh);
+                    spec.deep = dw <= 1280;
+                    spawn_worker(s.clone(), spec);
                     s
                 })
                 .clone()
@@ -390,14 +601,27 @@ impl FrameService {
         });
     }
 
+    /// drop decoders and pictures of a medium (colour settings or file changed)
+    pub fn forget(&self, id: Id) {
+        self.workers.lock().unwrap().retain(|k, s| {
+            let keep = k.media & !(1 << 40) != id;
+            if !keep {
+                *s.quit.lock().unwrap() = true;
+                s.cv.notify_one();
+            }
+            keep
+        });
+        self.forget_image(id);
+    }
+
     pub fn forget_image(&self, id: Id) {
         self.images.lock().unwrap().remove(&id);
     }
 }
 
-fn spawn_worker(s: Arc<WorkerShared>, path: String, w: usize, h: usize, fps: f64) {
+fn spawn_worker(s: Arc<WorkerShared>, spec: DecodeSpec) {
     std::thread::spawn(move || {
-        let mut dec = StreamDecoder::new(&path, w, h, fps);
+        let mut dec = StreamDecoder::new(spec);
         let mut prefetched = 0usize;
         loop {
             let req = {
@@ -409,8 +633,7 @@ fn spawn_worker(s: Arc<WorkerShared>, path: String, w: usize, h: usize, fps: f64
                         if *s.quit.lock().unwrap() {
                             return;
                         }
-                        if let Some((t, f)) = dec.prefetch_next() {
-                            let idx = (t * fps + 1e-6).round() as i64;
+                        if let Some((idx, f)) = dec.prefetch_next() {
                             push_frame(&s, idx, f);
                             prefetched += 1;
                             continue;
@@ -433,8 +656,7 @@ fn spawn_worker(s: Arc<WorkerShared>, path: String, w: usize, h: usize, fps: f64
             }
             prefetched = 0;
             if let Some(f) = dec.frame_at(t) {
-                let idx = (t * fps + 1e-6).floor() as i64;
-                push_frame(&s, idx, f);
+                push_frame(&s, dec.index(t), f);
             }
         }
     });
@@ -446,11 +668,14 @@ fn push_frame(s: &WorkerShared, idx: i64, f: Arc<Frame>) {
         return;
     }
     fr.push((idx, f));
-    if fr.len() > 40 {
+    let bytes = |f: &Frame| f.rgba.len() + f.deep.len() * 2;
+    while fr.len() > 40 || (fr.len() > 14 && fr.iter().map(|(_, f)| bytes(f)).sum::<usize>() > 400 << 20) {
         // drop the frame farthest from the newest
         let newest = idx;
         if let Some(pos) = fr.iter().enumerate().max_by_key(|(_, (i, _))| (i - newest).abs()).map(|(p, _)| p) {
             fr.remove(pos);
+        } else {
+            break;
         }
     }
 }
@@ -501,10 +726,10 @@ impl ThumbService {
 
 fn make_thumb(m: &MediaItem) -> Option<Frame> {
     match m.kind {
-        MediaKind::Image => load_image(&m.path, 192),
+        MediaKind::Image => load_image_of(m, 192),
         MediaKind::Video => {
             let (w, h) = fit_size(m.width, m.height, 192, 108);
-            let mut d = StreamDecoder::new(&m.path, w, h, m.fps);
+            let mut d = StreamDecoder::new(DecodeSpec::new(m, w, h));
             let t = (m.duration * 0.1).min(5.0);
             d.frame_at(t).map(|f| (*f).clone())
         }
@@ -533,11 +758,70 @@ pub struct AudioCache {
     pub bufs: Mutex<HashMap<Id, Option<Arc<AudioBuf>>>>,
     pending: Mutex<Vec<(Id, String)>>,
     cv: Condvar,
+    /// computed sounds (stretched clips, nested timelines) by content
+    derived: Mutex<HashMap<u64, (u64, Option<Arc<AudioBuf>>)>>,
+    clock: std::sync::atomic::AtomicU64,
+    busy: Mutex<std::collections::HashSet<Id>>,
+    me: std::sync::Weak<AudioCache>,
 }
 
+/// computes a derived sound in the background
+pub type DeriveJob = Box<dyn FnOnce(&AudioCache) -> AudioBuf + Send>;
+
 impl AudioCache {
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn derived(&self, key: u64) -> Option<Arc<AudioBuf>> {
+        let t = self.tick();
+        let mut d = self.derived.lock().unwrap();
+        let e = d.get_mut(&key)?;
+        e.0 = t;
+        e.1.clone()
+    }
+    pub fn insert_derived(&self, key: u64, b: Arc<AudioBuf>) {
+        let t = self.tick();
+        let mut d = self.derived.lock().unwrap();
+        d.insert(key, (t, Some(b)));
+        // at most about 1 GB, the longest unused go first
+        while d.values().filter_map(|v| v.1.as_ref()).map(|b| b.samples.len() * 2).sum::<usize>() > 1 << 30 {
+            let Some(k) = d.iter().filter(|(k, v)| v.1.is_some() && **k != key).min_by_key(|(_, v)| v.0).map(|(k, _)| *k) else { break };
+            d.remove(&k);
+        }
+    }
+    /// compute in the background unless it is already being computed
+    pub fn derive(&self, key: u64, job: DeriveJob) {
+        let t = self.tick();
+        if self.derived.lock().unwrap().insert(key, (t, None)).is_some() {
+            return;
+        }
+        let Some(me) = self.me.upgrade() else { return };
+        std::thread::spawn(move || {
+            let b = Arc::new(job(&me));
+            me.insert_derived(key, b);
+        });
+    }
+    /// number of finished sounds (changes when something new is ready)
+    pub fn ready_count(&self) -> usize {
+        self.bufs.lock().unwrap().values().filter(|v| v.is_some()).count() + self.derived.lock().unwrap().values().filter(|v| v.1.is_some()).count()
+    }
+    /// file was read, but holds no usable sound
+    pub fn failed(&self, id: Id) -> bool {
+        self.bufs.lock().unwrap().get(&id).is_some_and(|b| b.is_none()) && !self.busy.lock().unwrap().contains(&id)
+    }
+    pub fn set(&self, id: Id, b: Arc<AudioBuf>) {
+        self.bufs.lock().unwrap().insert(id, Some(b));
+    }
     pub fn new() -> Arc<Self> {
-        let s = Arc::new(AudioCache { bufs: Mutex::new(HashMap::new()), pending: Mutex::new(vec![]), cv: Condvar::new() });
+        let s = Arc::new_cyclic(|me| AudioCache {
+            bufs: Mutex::new(HashMap::new()),
+            pending: Mutex::new(vec![]),
+            cv: Condvar::new(),
+            derived: Default::default(),
+            clock: Default::default(),
+            busy: Default::default(),
+            me: me.clone(),
+        });
         for _ in 0..2 {
             let s2 = s.clone();
             std::thread::spawn(move || loop {
@@ -550,6 +834,7 @@ impl AudioCache {
                 };
                 let b = decode_audio(&job.1);
                 s2.bufs.lock().unwrap().insert(job.0, b.map(Arc::new));
+                s2.busy.lock().unwrap().remove(&job.0);
             });
         }
         s
@@ -558,11 +843,16 @@ impl AudioCache {
         if !m.has_audio {
             return None;
         }
+        if m.kind == MediaKind::Compound {
+            // filled by audio::compound_buf
+            return self.bufs.lock().unwrap().get(&m.id).cloned().flatten();
+        }
         let mut b = self.bufs.lock().unwrap();
         if let Some(x) = b.get(&m.id) {
             return x.clone();
         }
         b.insert(m.id, None);
+        self.busy.lock().unwrap().insert(m.id);
         self.pending.lock().unwrap().push((m.id, m.path.clone()));
         self.cv.notify_one();
         None
@@ -571,7 +861,7 @@ impl AudioCache {
         self.bufs.lock().unwrap().insert(id, Some(Arc::new(buf)));
     }
     pub fn is_loading(&self) -> usize {
-        self.pending.lock().unwrap().len()
+        self.busy.lock().unwrap().len() + self.derived.lock().unwrap().values().filter(|v| v.1.is_none()).count()
     }
 }
 
@@ -619,4 +909,64 @@ pub fn write_wav(path: &str, samples: &[i16], sr: u32) -> std::io::Result<()> {
     }
     f.write_all(&bytes)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// numbered frames: brightness = frame number * 4
+    fn clip(name: &str, vf: &str, enc: &[&str]) -> Option<String> {
+        if !ffmpeg_available() {
+            return None;
+        }
+        let dir = std::env::temp_dir().join("schnittwerk_tests");
+        std::fs::create_dir_all(&dir).ok()?;
+        let p = dir.join(name).to_string_lossy().to_string();
+        let st = ffmpeg_cmd("ffmpeg").args(["-y", "-v", "error", "-nostdin", "-f", "lavfi", "-i", vf]).args(enc).arg(&p).status().ok()?;
+        st.success().then_some(p)
+    }
+    fn item(p: &str) -> MediaItem {
+        probe(p).unwrap()
+    }
+    #[test]
+    fn every_frame_is_hit_exactly() {
+        for (n, r) in [("n25.mkv", "25"), ("n2997.mkv", "30000/1001")] {
+            let Some(p) = clip(n, &format!("color=black:s=64x64:r={r}:d=2,geq=lum='16+N*4':cb=128:cr=128"), &["-c:v", "ffv1"]) else { return };
+            let m = item(&p);
+            let mut d = StreamDecoder::new(DecodeSpec::new(&m, 64, 64));
+            for i in [0i64, 1, 2, 7, 30, 31, 12, 13, 48, 5] {
+                let f = d.frame_at(i as f64 / m.fps).unwrap();
+                let want = (i as f32 * 4.0 / 219.0 * 255.0).round();
+                assert!((f.rgba[0] as f32 - want).abs() <= 1.5, "{n} Bild {i}: {} statt {want}", f.rgba[0]);
+            }
+        }
+    }
+    #[test]
+    fn colours_survive_decoding() {
+        // the same colour, stored with different matrices
+        for (n, m, h) in [("c709.mkv", "bt709", 720), ("c601.mkv", "smpte170m", 480), ("c2020.mkv", "bt2020", 720)] {
+            let vf = format!("color=0xC83228:s=640x{h}:r=25:d=0.4,format=gbrp,scale=out_color_matrix={m}:out_range=tv,format=yuv444p10le");
+            let sp = if m == "bt2020" { "bt2020nc" } else { m };
+            let Some(p) = clip(n, &vf, &["-c:v", "ffv1", "-colorspace", sp, "-color_range", "tv"]) else { return };
+            let it = item(&p);
+            let mut s = DecodeSpec::new(&it, 64, 48);
+            s.deep = true;
+            let f = StreamDecoder::new(s).frame_at(0.0).unwrap();
+            assert!(!f.deep.is_empty(), "10 Bit muss erkannt werden");
+            for (a, b) in f.rgba[..3].iter().zip([0xC8, 0x32, 0x28]) {
+                assert!((*a as i32 - b).abs() <= 1, "{n}: {:?}", &f.rgba[..3]);
+            }
+        }
+    }
+    #[test]
+    fn variable_frame_rate_keeps_time() {
+        // first second 10 fps, then 30 fps
+        let Some(p) = clip("vfr.mkv", "color=black:s=64x64:r=30:d=2,geq=lum='16+N*3':cb=128:cr=128,select='if(lt(t,1),not(mod(n,3)),1)'", &["-fps_mode", "vfr", "-c:v", "ffv1"]) else { return };
+        let mut m = item(&p);
+        m.fps = 30.0;
+        let mut d = StreamDecoder::new(DecodeSpec::new(&m, 64, 64));
+        let f = d.frame_at(1.5).unwrap();
+        let n = f.rgba[0] as f32 / 255.0 * 219.0 / 3.0;
+        assert!((n - 45.0).abs() < 1.6, "Bild {n} statt 45");
+    }
 }

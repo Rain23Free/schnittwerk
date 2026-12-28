@@ -163,7 +163,7 @@ impl App {
                             ui.close();
                         }
                         if ui.button("Im Explorer zeigen").clicked() {
-                            let _ = std::process::Command::new("explorer").arg("/select,").arg(&p).spawn();
+                            let _ = !crate::dlg::headless() && std::process::Command::new("explorer").arg("/select,").arg(&p).spawn().is_ok();
                             ui.close();
                         }
                     });
@@ -322,7 +322,7 @@ impl App {
             if ui.selectable_label(self.pool_list_view, "☰").on_hover_text("Listenansicht").clicked() {
                 self.pool_list_view = true;
             }
-            if ui.small_button("＋").on_hover_text("Medien importieren (Strg+I)").clicked() {
+            if ui.small_button("+").on_hover_text("Medien importieren (Strg+I)").clicked() {
                 self.queue.push(Action::ImportMedia);
             }
         });
@@ -440,7 +440,7 @@ impl App {
                 });
             }
             if items.is_empty() && !show_tl {
-                ui.label(RichText::new("Keine Clips. Dateien hierher ziehen oder „＋“ zum Importieren.").color(TXT_DIM));
+                ui.label(RichText::new("Keine Clips. Dateien hierher ziehen oder „+“ zum Importieren.").color(TXT_DIM));
             }
         });
         // drop from media storage list
@@ -616,7 +616,7 @@ impl App {
                 ui.close();
             }
             if !path.is_empty() && ui.button("Im Explorer zeigen").clicked() {
-                let _ = std::process::Command::new("explorer").arg("/select,").arg(&path).spawn();
+                let _ = !crate::dlg::headless() && std::process::Command::new("explorer").arg("/select,").arg(&path).spawn().is_ok();
                 ui.close();
             }
             if !path.is_empty() && ui.button("Fehlende Medien suchen …").clicked() {
@@ -743,22 +743,28 @@ impl App {
                 }
             });
             egui::CollapsingHeader::new("Audio-Übergänge").default_open(false).show(ui, |ui| {
-                for (n, frames_mult) in [("Kreuzblende 0 dB", 1.0f32), ("Kreuzblende +3 dB", 1.0), ("Kreuzblende −3 dB", 1.0)] {
+                for (n, tip, cross) in [("Kreuzblende zum vorigen Clip", "Klicken: Die ausgewählten Audioclips blenden vom Clip davor herüber", true), ("Ein- und Ausblenden", "Klicken: ausgewählten Audioclips Ein- und Ausblende geben", false)] {
                     if !ok(n) {
                         continue;
                     }
-                    let r = ui.add(egui::Label::new(format!("⇄ {n}")).sense(Sense::click()));
-                    if r.double_clicked() || r.clicked() {
-                        let len = (self.project.settings.default_transition_frames as f32 * frames_mult) as i64;
-                        for id in self.target_clips() {
-                            if let Some(c) = self.tlm().clip_mut(id) {
-                                c.fade_in = len.min(c.duration);
-                                c.fade_out = len.min(c.duration);
+                    let r = ui.add(egui::Label::new(format!("⇄ {n}")).sense(Sense::click())).on_hover_text(tip);
+                    if r.clicked() {
+                        let len = self.project.settings.default_transition_frames;
+                        let ids: Vec<Id> = self.target_clips().into_iter().filter(|id| self.tl().find_clip(*id).map(|x| x.0) == Some(TrackKind::Audio)).collect();
+                        for id in &ids {
+                            if let Some(c) = self.tlm().clip_mut(*id) {
+                                let l = len.min(c.duration);
+                                if cross {
+                                    c.transition_in = Some(Transition { kind: TransitionKind::AudioCrossfade, frames: l });
+                                } else {
+                                    c.fade_in = l;
+                                    c.fade_out = l;
+                                }
                             }
                         }
                         self.label("Audio-Blende");
+                        self.notify(if ids.is_empty() { "Bitte einen Audioclip auswählen".to_string() } else { format!("{n}: {} Clip(s)", ids.len()) });
                     }
-                    r.on_hover_text("Klicken: ausgewählten Audioclips Ein- und Ausblende geben");
                 }
             });
             egui::CollapsingHeader::new("Titel").default_open(true).show(ui, |ui| {
@@ -791,7 +797,9 @@ impl App {
                     if r.drag_started() {
                         egui::DragAndDrop::set_payload(&ctx, DragItem::Generator(k));
                     }
-                    if r.double_clicked() {
+                    if r.double_clicked() && k == GeneratorKind::Adjustment {
+                        self.add_adjustment();
+                    } else if r.double_clicked() {
                         let mid = self.add_generated_media(MediaKind::Generator, Some(k), None);
                         self.sel_media.clear();
                         self.sel_media.insert(mid);
@@ -817,7 +825,7 @@ impl App {
                         }
                         for id in ids {
                             if let Some(c) = self.tlm().clip_mut(id) {
-                                c.fx.push(Fx { kind: k, amount: k.default_amount(), enabled: true });
+                                c.fx.push(Fx::new(k));
                             }
                         }
                         self.inspector_tab = 2;
@@ -827,6 +835,7 @@ impl App {
                     r.on_hover_text("Auf einen Clip ziehen oder doppelklicken");
                 }
             });
+            self.plugin_library(ui, &ok);
             egui::CollapsingHeader::new("Tonbibliothek").default_open(false).show(ui, |ui| {
                 let audio: Vec<MediaItem> = self.project.media.iter().filter(|m| m.kind == MediaKind::Audio).cloned().collect();
                 if audio.is_empty() {
@@ -931,6 +940,7 @@ impl App {
         let mut changed = false;
         let tab = self.inspector_tab;
         let playhead = self.tl().playhead;
+        let mut media_ext: Option<MediaExt> = None;
         let mut seek: Option<i64> = None;
         let Some(c) = self.tlm().clip_mut(cid) else { return };
         egui::ScrollArea::vertical().id_salt("insp").show(ui, |ui| {
@@ -965,9 +975,62 @@ impl App {
                             ui.label("Hintergrundfarbe");
                             changed |= color_edit_u8(ui, &mut ts.bg_color);
                             ui.end_row();
+                            let x = &mut ts.x;
+                            ui.label("Schriftart");
+                            egui::ComboBox::from_id_salt("tfont").width(190.0).height(320.0).selected_text(if x.font.is_empty() { "Segoe UI" } else { &x.font }).show_ui(ui, |ui| {
+                                for n in crate::titles::families() {
+                                    if ui.selectable_label(x.font == n, &n).clicked() {
+                                        x.font = n;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Ausrichtung");
+                            ui.horizontal(|ui| {
+                                for (i, n) in ["Links", "Mitte", "Rechts"].iter().enumerate() {
+                                    changed |= ui.selectable_value(&mut x.align, i as u8, *n).changed();
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Zeilenabstand");
+                            changed |= ui.add(egui::Slider::new(&mut x.line_spacing, 0.6..=2.5)).changed();
+                            ui.end_row();
+                            ui.label("Kontur");
+                            ui.horizontal(|ui| {
+                                changed |= ui.add(egui::Slider::new(&mut x.outline, 0.0..=0.2)).changed();
+                                changed |= color_edit_u8(ui, &mut x.outline_color);
+                            });
+                            ui.end_row();
+                            ui.label("Schatten");
+                            ui.horizontal(|ui| {
+                                changed |= ui.add(egui::Slider::new(&mut x.shadow, 0.0..=0.3)).changed();
+                                changed |= color_edit_u8(ui, &mut x.shadow_color);
+                            });
+                            ui.end_row();
+                            ui.label("Schatten weich");
+                            changed |= ui.add(egui::Slider::new(&mut x.shadow_blur, 0.0..=0.3)).changed();
+                            ui.end_row();
+                            for (n, v) in [("Auftritt", &mut x.anim_in), ("Abgang", &mut x.anim_out)] {
+                                ui.label(n);
+                                egui::ComboBox::from_id_salt(n).selected_text(TitleStyle::ANIM.get(*v as usize).copied().unwrap_or("?")).show_ui(ui, |ui| {
+                                    for (i, a) in TitleStyle::ANIM.iter().enumerate() {
+                                        changed |= ui.selectable_value(v, i as u8, *a).changed();
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                            ui.label("Dauer der Bewegung");
+                            changed |= ui.add(egui::DragValue::new(&mut x.anim_frames).range(1..=250).suffix(" Bilder")).changed();
+                            ui.end_row();
                         });
                     }
-                    if let (Some(m), Some(gs)) = (&media, c.generator.as_mut()) {
+                    let adjust = media.as_ref().is_some_and(|m| m.generator == Some(GeneratorKind::Adjustment));
+                    if adjust {
+                        section(ui, "Anpassungsclip");
+                        ui.label(RichText::new("Farbe, Effekte, Zoom und Deckkraft dieses Clips wirken auf das fertige Bild aller Spuren darunter.").size(11.0).color(TXT_DIM));
+                    }
+                    if let (Some(m), Some(gs), false) = (&media, c.generator.as_mut(), adjust) {
                         section(ui, &format!("Generator – {}", m.generator.map(|g| g.name()).unwrap_or("")));
                         egui::Grid::new("gengrid").num_columns(2).show(ui, |ui| {
                             ui.label("Farbe 1");
@@ -1096,49 +1159,107 @@ impl App {
                             ui.label(lbl);
                             let mut on = tr.is_some();
                             if ui.checkbox(&mut on, "").changed() {
-                                *tr = if on { Some(Transition { kind: TransitionKind::CrossDissolve, frames: 25 }) } else { None };
+                                *tr = if on { Some(Transition { kind: if kind == TrackKind::Audio { TransitionKind::AudioCrossfade } else { TransitionKind::CrossDissolve }, frames: 25 }) } else { None };
                                 changed = true;
                             }
                             if let Some(t) = tr {
                                 egui::ComboBox::from_id_salt(("trk", lbl)).selected_text(t.kind.name()).show_ui(ui, |ui| {
-                                    for k in TransitionKind::VIDEO {
-                                        changed |= ui.selectable_value(&mut t.kind, k, k.name()).changed();
+                                    let sound = [TransitionKind::AudioCrossfade];
+                                    for k in if kind == TrackKind::Audio { &sound[..] } else { &TransitionKind::VIDEO[..] } {
+                                        changed |= ui.selectable_value(&mut t.kind, *k, k.name()).changed();
                                     }
                                 });
                                 changed |= ui.add(egui::DragValue::new(&mut t.frames).range(1..=500).suffix(" B")).changed();
                             }
                         });
                     }
+                    if kind == TrackKind::Audio {
+                        ui.label(RichText::new("Klangeffekte liegen auf der Spur: im Mischpult auf „Kanalzug“ klicken.").size(11.0).color(TXT_DIM));
+                        return;
+                    }
                     section(ui, "Effekte");
                     let mut remove = None;
                     let mut up = None;
-                    for (i, fx) in c.fx.iter_mut().enumerate() {
+                    for i in 0..c.fx.len() {
+                        let k = c.fx[i].kind;
                         ui.horizontal(|ui| {
-                            changed |= ui.checkbox(&mut fx.enabled, fx.kind.name()).changed();
+                            let name = c.fx[i].name();
+                            changed |= ui.checkbox(&mut c.fx[i].enabled, name).changed();
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("🗑").on_hover_text("Effekt entfernen").clicked() {
                                     remove = Some(i);
                                 }
-                                if i > 0 && ui.small_button("⬆").clicked() {
+                                if i > 0 && ui.small_button("⬆").on_hover_text("Früher anwenden").clicked() {
                                     up = Some(i);
+                                }
+                                if ui.small_button("↺").on_hover_text("Werte zurücksetzen").clicked() {
+                                    let on = c.fx[i].enabled;
+                                    let ofx = c.fx[i].ofx.take().map(|mut o| {
+                                        o.vals.clear();
+                                        o
+                                    });
+                                    c.fx[i] = Fx { enabled: on, ofx, ..Fx::new(k) };
+                                    c.keys.retain(|x| x.param != KeyParam::Fx(i as u8));
+                                    changed = true;
                                 }
                             });
                         });
-                        let (a, b) = fx.kind.amount_range();
-                        changed |= ui.add(egui::Slider::new(&mut fx.amount, a..=b).text("Stärke")).changed();
+                        egui::Grid::new(("fxgrid", i)).num_columns(2).show(ui, |ui| {
+                            let (a, b) = k.amount_range();
+                            changed |= kf_row(ui, c, KeyParam::Fx(i as u8), playhead, &mut seek, if k == FxKind::Plugin { "Anteil" } else { "Stärke" }, |ui, v| ui.add(egui::Slider::new(v, a..=b)).changed(), None);
+                            for (pi, (name, lo, hi, _)) in k.params().iter().enumerate() {
+                                ui.label(*name);
+                                let mut v = c.fx[i].get(pi);
+                                if ui.add(egui::Slider::new(&mut v, *lo..=*hi)).changed() {
+                                    c.fx[i].set(pi, v);
+                                    changed = true;
+                                }
+                                ui.end_row();
+                            }
+                        });
+                        let (id, len, rel) = (c.id, c.duration, (playhead - c.start).clamp(0, (c.duration - 1).max(0)));
+                        if let Some(o) = &mut c.fx[i].ofx {
+                            let shot = crate::ofx::Shot { key: crate::ofx::place_key(id, i, o), time: rel, len, fps, scale: 1.0 };
+                            changed |= crate::ofx_ui::controls(ui, o, shot, (pw as f64, ph as f64));
+                        }
                     }
                     if let Some(i) = remove {
                         c.fx.remove(i);
+                        // the keyframes follow their effect
+                        c.keys.retain(|k| k.param != KeyParam::Fx(i as u8));
+                        for k in c.keys.iter_mut() {
+                            if let KeyParam::Fx(n) = &mut k.param {
+                                if *n as usize > i {
+                                    *n -= 1;
+                                }
+                            }
+                        }
                         changed = true;
                     }
                     if let Some(i) = up {
                         c.fx.swap(i, i - 1);
+                        for k in c.keys.iter_mut() {
+                            if let KeyParam::Fx(n) = &mut k.param {
+                                *n = match *n as usize {
+                                    x if x == i => i as u8 - 1,
+                                    x if x + 1 == i => i as u8,
+                                    x => x as u8,
+                                };
+                            }
+                        }
                         changed = true;
                     }
-                    ui.menu_button("＋ Effekt hinzufügen", |ui| {
+                    ui.menu_button("+ Effekt hinzufügen", |ui| {
                         for k in FxKind::ALL {
                             if ui.button(k.name()).clicked() {
-                                c.fx.push(Fx { kind: k, amount: k.default_amount(), enabled: true });
+                                c.fx.push(Fx::new(k));
+                                changed = true;
+                                ui.close();
+                            }
+                        }
+                        for p in crate::ofx::list().iter().filter(|p| p.error.is_empty()) {
+                            if ui.button(format!("🔌 {}", p.label)).clicked() {
+                                c.fx.push(Fx::plugin(p));
                                 changed = true;
                                 ui.close();
                             }
@@ -1150,8 +1271,9 @@ impl App {
                 }
                 3 => {
                     section(ui, "Tempo");
+                    let ramp = c.is_animated(KeyParam::Speed);
                     let mut pct = c.speed * 100.0;
-                    if ui.add(egui::Slider::new(&mut pct, 5.0..=1000.0).logarithmic(true).suffix(" %").text("Geschwindigkeit")).changed() {
+                    if ui.add_enabled(!ramp, egui::Slider::new(&mut pct, 5.0..=1000.0).logarithmic(true).suffix(" %").text("Geschwindigkeit")).changed() {
                         let old_len = c.source_len(fps);
                         c.speed = pct / 100.0;
                         c.duration = ((old_len / c.speed) * fps).round().max(1.0) as i64;
@@ -1159,6 +1281,33 @@ impl App {
                     }
                     changed |= ui.checkbox(&mut c.reverse, "Rückwärts").changed();
                     changed |= ui.checkbox(&mut c.freeze, "Als Standbild halten").changed();
+                    section(ui, "Tempo-Rampe");
+                    egui::Grid::new("ramp").num_columns(2).show(ui, |ui| {
+                        changed |= kf_row(
+                            ui,
+                            c,
+                            KeyParam::Speed,
+                            playhead,
+                            &mut seek,
+                            "Tempo hier",
+                            |ui, v| {
+                                let mut p = *v * 100.0;
+                                let ch = ui.add_enabled(ramp, egui::Slider::new(&mut p, 5.0..=1000.0).logarithmic(true).suffix(" %")).on_disabled_hover_text("Erst mit der Raute einen Keyframe setzen").changed();
+                                *v = p / 100.0;
+                                ch
+                            },
+                            None,
+                        );
+                    });
+                    ui.label(RichText::new("Mit Keyframes ändert sich das Tempo innerhalb des Clips; seine Länge in der Timeline bleibt. Fertige Rampen: Menü Clip → Tempo-Rampe.").size(11.0).color(TXT_DIM));
+                    section(ui, "Zwischenbilder und Ton");
+                    if kind == TrackKind::Video {
+                        for (i, (n, tip)) in [("Bilder wiederholen", "Schnell, kann bei Zeitlupe ruckeln"), ("Bilder überblenden", "Weicher, leicht verwischt"), ("Bewegung berechnen", "Erzeugt echte Zwischenbilder; rechnet länger. Während der Wiedergabe wird nur überblendet")].iter().enumerate() {
+                            changed |= ui.radio_value(&mut c.ext.retime, i as u8, *n).on_hover_text(*tip).changed();
+                        }
+                    }
+                    changed |= ui.checkbox(&mut c.ext.tape_pitch, "Tonhöhe ändert sich mit dem Tempo (wie beim Tonband)").changed();
+                    ui.separator();
                     ui.label(format!("Dauer: {}", fmt_tc(c.duration, fps)));
                     ui.label(format!("Quell-In: {}", fmt_secs(c.source_in)));
                 }
@@ -1192,6 +1341,66 @@ impl App {
                             ui.end_row();
                         });
                     }
+                    if let Some((m, r)) = media.as_ref().and_then(|m| Some((m, m.ext.raw.as_ref()?))) {
+                        section(ui, "RAW-Entwicklung");
+                        let mut r2 = r.clone();
+                        egui::Grid::new("rawdev").num_columns(2).show(ui, |ui| {
+                            ui.label("Belichtung");
+                            ui.add(egui::Slider::new(&mut r2.exposure, -4.0..=4.0).max_decimals(2).suffix(" Blenden"));
+                            ui.end_row();
+                            ui.label("Weißabgleich");
+                            let mut own = r2.kelvin > 0.0;
+                            if ui.checkbox(&mut own, "selbst einstellen").on_hover_text("Sonst gilt die Einstellung der Kamera").changed() {
+                                r2.kelvin = if own { crate::dng::read(&m.path).map_or(5600.0, |d| (d.shot_kelvin() / 50.0).round() as f32 * 50.0) } else { 0.0 };
+                            }
+                            ui.end_row();
+                            ui.label("Farbtemperatur");
+                            ui.add_enabled(own && r2.kelvin > 0.0, egui::Slider::new(&mut r2.kelvin, 2000.0..=12000.0).step_by(50.0).suffix(" K"));
+                            ui.end_row();
+                            ui.label("Grün / Magenta");
+                            ui.add(egui::Slider::new(&mut r2.tint, -100.0..=100.0).max_decimals(0));
+                            ui.end_row();
+                            ui.label("Helle Stellen");
+                            ui.checkbox(&mut r2.recover, "Zeichnung zurückholen");
+                            ui.end_row();
+                            ui.label("Ergebnis");
+                            ui.checkbox(&mut r2.log, "als Log lassen").on_hover_text("DaVinci Intermediate / Wide Gamut ohne Wandlung, zum Graden mit eigener LUT");
+                            ui.end_row();
+                        });
+                        if r2 != *r {
+                            media_ext = Some(MediaExt { raw: Some(r2), ..m.ext.clone() });
+                        }
+                    } else if let Some(m) = media.as_ref().filter(|m| matches!(m.kind, MediaKind::Video | MediaKind::Image)) {
+                        section(ui, "Farbe der Datei");
+                        let mut e = m.ext.clone();
+                        egui::Grid::new("inputcs").num_columns(2).show(ui, |ui| {
+                            ui.label("Aufgenommen in");
+                            let list = crate::colorspace::INPUTS;
+                            egui::ComboBox::from_id_salt("inputcs").width(200.0).selected_text(list.get(e.input_cs as usize).map(|x| x.0).unwrap_or("?")).show_ui(ui, |ui| {
+                                for (i, x) in list.iter().enumerate() {
+                                    ui.selectable_value(&mut e.input_cs, i as u8, x.0);
+                                }
+                            });
+                            ui.end_row();
+                            if m.kind == MediaKind::Video {
+                                ui.label("Farbmatrix");
+                                let names = ["Wie in der Datei angegeben", "BT.601 (SD)", "BT.709 (HD)", "BT.2020 (UHD)"];
+                                egui::ComboBox::from_id_salt("matrix").width(200.0).selected_text(names[e.matrix as usize % 4]).show_ui(ui, |ui| {
+                                    for (i, x) in names.iter().enumerate() {
+                                        ui.selectable_value(&mut e.matrix, i as u8, *x);
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label("Voller Bereich");
+                                ui.checkbox(&mut e.full_range, "0–255 statt 16–235");
+                                ui.end_row();
+                            }
+                        });
+                        ui.label(RichText::new("Gilt für die Datei, also für alle Clips daraus. Log-Material wird beim Laden in den Farbraum der Timeline gewandelt.").size(11.0).color(TXT_DIM));
+                        if (e.input_cs, e.matrix, e.full_range) != (m.ext.input_cs, m.ext.matrix, m.ext.full_range) {
+                            media_ext = Some(e);
+                        }
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Clipname");
                         changed |= ui.text_edit_singleline(&mut c.name).changed();
@@ -1201,6 +1410,14 @@ impl App {
         });
         if changed {
             self.label("Inspektor");
+        }
+        if let (Some(e), Some(m)) = (media_ext, media) {
+            if let Some(x) = self.project.media_mut(m.id) {
+                x.ext = e;
+            }
+            self.frames.forget(m.id);
+            self.tex_keys.clear();
+            self.label("Farbe der Datei");
         }
         if let Some(f) = seek {
             self.seek(f);
@@ -1253,7 +1470,7 @@ impl App {
             }
             ui.separator();
             let sc = if self.snapping { ACCENT } else { TXT_DIM };
-            if ui.add(egui::Button::new(RichText::new("🧲").color(sc))).on_hover_text("Einrasten (N)").clicked() {
+            if ui.add(egui::Button::new(RichText::new("Einrasten").size(11.5).color(sc))).on_hover_text("Einrasten (N)").clicked() {
                 self.snapping = !self.snapping;
             }
             let lc = if self.linked_sel { ACCENT } else { TXT_DIM };
@@ -1452,7 +1669,7 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let sc = if this.snapping { ACCENT } else { TXT_DIM };
-                    if ui.add(egui::Button::new(RichText::new("🧲").color(sc))).on_hover_text("Einrasten").clicked() {
+                    if ui.add(egui::Button::new(RichText::new("Einrasten").size(11.5).color(sc))).on_hover_text("Einrasten").clicked() {
                         this.snapping = !this.snapping;
                     }
                 });

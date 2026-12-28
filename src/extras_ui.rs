@@ -18,6 +18,10 @@ const MEDIA_EXT: &[&str] = &["mp4", "mov", "mxf", "mkv", "avi", "m4v", "mts", "w
 impl App {
     // ------------------------------------------------------------ upkeep
     pub fn poll_extras(&mut self, ctx: &Context) {
+        self.poll_plugins(ctx);
+        self.poll_vst();
+        self.poll_team(ctx);
+        self.ui_service(ctx);
         // background task finished?
         let finished = self.x.task.as_ref().and_then(|t| t.done.lock().unwrap().take());
         if let Some(r) = finished {
@@ -93,6 +97,8 @@ impl App {
     fn finish_task(&mut self, title: &str, r: BgResult) {
         match r {
             BgResult::Message(m) => self.notify(m),
+            BgResult::Exchange(i, v) => self.finish_exchange(i, v),
+            BgResult::Subtitles(t, v) => self.finish_speech(t, v),
             BgResult::Failed(e) => self.notify(format!("{title}: {e}")),
             BgResult::Imported(paths) => {
                 let n = paths.len();
@@ -128,6 +134,7 @@ impl App {
                 self.label("Fenster verfolgen");
                 self.notify(format!("Fenster verfolgt: {n} Bilder"));
             }
+            BgResult::Mask(cid, ni, file, of) => self.ai_done(cid, ni, file, of),
             BgResult::Silence(ranges) => {
                 let fps = self.fps();
                 let n = ranges.len();
@@ -205,9 +212,9 @@ impl App {
                 }
                 "satt" | "blass" => {
                     let d = if c == "satt" { 0.05 } else { -0.05 };
-                    if let Some(cid) = self.color_clip() {
+                    if self.grade_ref().is_some() {
                         let ni = self.color.node;
-                        if let Some(n) = self.tlm().clip_mut(cid).and_then(|c| c.grade.nodes.get_mut(ni)) {
+                        if let Some(n) = self.grade_mut().and_then(|g| g.nodes.get_mut(ni)) {
                             n.saturation = (n.saturation + d).clamp(0.0, 2.0);
                         }
                         self.label("Farbe aus der Ferne steuern");
@@ -421,53 +428,7 @@ impl App {
                 });
             }
             XDialog::Collab { folder } => {
-                xwin("Mehrbenutzer-Zusammenarbeit").show(ctx, |ui| {
-                    ui.label("Gemeinsamer Projektordner (z. B. Netzlaufwerk). Wer das Projekt öffnet, wird dort eingetragen; andere sehen, wer gerade arbeitet.");
-                    ui.horizontal(|ui| {
-                        ui.text_edit_singleline(folder);
-                        if ui.button("Ordner …").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                *folder = p.to_string_lossy().to_string();
-                            }
-                        }
-                    });
-                    let dir = std::path::PathBuf::from(folder.as_str());
-                    let locks: Vec<String> = std::fs::read_dir(&dir).map(|rd| rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "swlock")).filter_map(|e| std::fs::read_to_string(e.path()).ok()).collect()).unwrap_or_default();
-                    if !locks.is_empty() {
-                        ui.label(RichText::new("Gerade im Projekt:").strong());
-                        for l in &locks {
-                            ui.label(format!("• {l}"));
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Zusammenarbeit einschalten").clicked() {
-                            if !dir.is_dir() {
-                                self.notify("Bitte einen vorhandenen Ordner wählen");
-                            } else {
-                                let me = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Arbeitsplatz".into());
-                                let f = dir.join(format!("{me}.swlock"));
-                                match std::fs::write(&f, format!("{me} – {}", self.project.name)) {
-                                    Ok(()) => {
-                                        self.project.ext.collab = true;
-                                        if let Some(pp) = &self.project_path {
-                                            let target = dir.join(pp.file_name().unwrap_or_default());
-                                            if target != *pp {
-                                                let _ = std::fs::copy(pp, &target);
-                                            }
-                                        }
-                                        self.label("Zusammenarbeit");
-                                        self.notify("Mehrbenutzer-Zusammenarbeit an – Projekt im gemeinsamen Ordner abgelegt");
-                                        keep = false;
-                                    }
-                                    Err(e) => self.notify(format!("Ordner nicht beschreibbar: {e}")),
-                                }
-                            }
-                        }
-                        if ui.button("Schließen").clicked() {
-                            keep = false;
-                        }
-                    });
-                });
+                xwin("Gemeinsam arbeiten").show(ctx, |ui| keep = self.team_dialog(ui, folder));
             }
             XDialog::MediaManage { dest, mode, used_only } => {
                 xwin("Medien verwalten").show(ctx, |ui| {
@@ -480,7 +441,7 @@ impl App {
                         ui.label("Ziel");
                         ui.text_edit_singleline(dest);
                         if ui.button("Ordner …").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            if let Some(p) = crate::dlg::file().pick_folder() {
                                 *dest = p.to_string_lossy().to_string();
                             }
                         }
@@ -582,7 +543,7 @@ impl App {
                                         c.transform = s.transform.clone();
                                     }
                                     if g {
-                                        c.grade = s.grade.clone();
+                                        c.set_grade(s.grade.clone());
                                     }
                                     if f {
                                         c.fx = s.fx.clone();
@@ -847,6 +808,9 @@ impl App {
                         }
                     });
                 });
+            }
+            XDialog::Speech => {
+                xwin("Untertitel aus Sprache").show(ctx, |ui| keep &= self.speech_dialog(ui));
             }
             XDialog::BurnIn { tc, name } => {
                 xwin("Daten einblenden").show(ctx, |ui| {
@@ -1273,7 +1237,7 @@ impl App {
                         if ui.button("LUT-Ordner öffnen").clicked() {
                             let d = data_dir().join("LUTs");
                             let _ = std::fs::create_dir_all(&d);
-                            let _ = std::process::Command::new("explorer").arg(&d).spawn();
+                            let _ = !crate::dlg::headless() && std::process::Command::new("explorer").arg(&d).spawn().is_ok();
                             self.notify("LUT-Ordner geöffnet – .cube-Dateien hier ablegen");
                         }
                     });
@@ -1348,7 +1312,7 @@ impl App {
                                 self.notify("Adresse kopiert");
                             }
                             if ui.button("Im Browser öffnen").clicked() {
-                                let _ = std::process::Command::new("cmd").args(["/C", "start", "", &addr]).spawn();
+                                let _ = !crate::dlg::headless() && std::process::Command::new("cmd").args(["/C", "start", "", &addr]).spawn().is_ok();
                             }
                             if ui.button("Beenden").clicked() {
                                 if let Some(r) = self.x.remote.take() {
@@ -1373,7 +1337,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.text_edit_singleline(folder);
                         if ui.button("Ordner …").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            if let Some(p) = crate::dlg::file().pick_folder() {
                                 *folder = p.to_string_lossy().to_string();
                             }
                         }
@@ -1409,7 +1373,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.text_edit_singleline(folder);
                         if ui.button("Ordner …").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            if let Some(p) = crate::dlg::file().pick_folder() {
                                 *folder = p.to_string_lossy().to_string();
                             }
                         }
