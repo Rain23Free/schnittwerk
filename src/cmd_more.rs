@@ -287,7 +287,10 @@ impl App {
             Action::ReportError => self.open_report(),
             Action::ToggleGpu => {
                 self.prefs.x.gpu_off = !self.prefs.x.gpu_off;
-                crate::gpu::set_enabled(!self.prefs.x.gpu_off);
+                // the self-test presses every command while others test the card
+                if !cfg!(test) {
+                    crate::gpu::set_enabled(!self.prefs.x.gpu_off);
+                }
                 self.save_prefs();
                 self.tex_keys.clear();
                 self.notify(crate::gpu::status());

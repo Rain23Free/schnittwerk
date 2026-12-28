@@ -1,7 +1,7 @@
 # Schnittwerk
 
 Eigenes Programm für Videoschnitt, Farbe, Effekte und Ton für Windows, geschrieben in Rust mit egui.
-Früher Stand (0.3.1), noch nicht für wichtige Projekte gedacht.
+Früher Stand (0.3.2), noch nicht für wichtige Projekte gedacht.
 
 ![Schnittwerk](docs/screenshot.png)
 

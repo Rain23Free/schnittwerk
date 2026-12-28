@@ -12,6 +12,8 @@ pub struct Service {
     pub show_update: bool,
     pub show_report: bool,
     pub show_ffmpeg: bool,
+    /// offered at the start by the program itself: waits for the other windows of the start
+    pub ffmpeg_later: bool,
     pub ffmpeg: crate::ffmpeg_get::Getter,
     ffmpeg_told: bool,
     pub updater: Updater,
@@ -24,6 +26,20 @@ pub struct Service {
     system: Option<Arc<Mutex<Option<String>>>>,
     /// what the last click in the report window did
     done: String,
+}
+impl Service {
+    /// The windows of the start come one after another, never on top of each other. What was asked
+    /// for with a click comes at once; the hint about the last run then waits.
+    fn next(&mut self, works: bool) {
+        if self.show_ffmpeg || works {
+            self.ffmpeg_later = false;
+        } else if self.ffmpeg_later && !self.crash_hint && !self.show_report && !self.show_update {
+            (self.ffmpeg_later, self.show_ffmpeg) = (false, true);
+        }
+    }
+    fn hint_now(&self) -> bool {
+        self.crash_hint && !self.show_ffmpeg && !self.show_update
+    }
 }
 fn pill(t: &str, c: Color32) -> egui::Button<'static> {
     let ink = if c == BTN { Color32::WHITE } else { Color32::BLACK };
@@ -79,10 +95,11 @@ impl App {
             self.tex_keys.clear();
             self.notify(crate::gpu::status());
         }
+        self.x.service.next(crate::ffmpeg_get::works());
         self.ui_update(ctx);
         self.ui_report(ctx);
         self.ui_ffmpeg(ctx);
-        if self.x.service.crash_hint {
+        if self.x.service.hint_now() {
             let (mut look, mut away) = (false, false);
             egui::Window::new("Schnittwerk wurde zuletzt nicht normal beendet").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
                 ui.set_width(440.0);
@@ -361,6 +378,80 @@ impl App {
         }
         if !open || close {
             self.x.service.show_report = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// hint and FFmpeg window at once are the same place on the screen
+    fn step(s: &mut Service, works: bool) -> (bool, bool) {
+        s.next(works);
+        (s.hint_now(), s.show_ffmpeg)
+    }
+
+    #[test]
+    fn windows_of_the_start_one_after_another() {
+        let start = || Service { crash_hint: true, ffmpeg_later: true, ..Default::default() };
+        // "Nicht nötig": FFmpeg follows, and once closed it stays closed
+        let mut s = start();
+        assert_eq!(step(&mut s, false), (true, false));
+        s.crash_hint = false;
+        assert_eq!(step(&mut s, false), (false, true));
+        s.show_ffmpeg = false;
+        assert_eq!(step(&mut s, false), (false, false));
+        // "Bericht ansehen": only after the report
+        let mut s = start();
+        (s.crash_hint, s.show_report) = (false, true);
+        assert_eq!(step(&mut s, false), (false, false));
+        s.show_report = false;
+        assert_eq!(step(&mut s, false), (false, true));
+        // asked for with a click: at once, the hint comes back afterwards
+        let mut s = start();
+        s.show_ffmpeg = true;
+        assert_eq!(step(&mut s, false), (false, true));
+        s.show_ffmpeg = false;
+        assert_eq!(step(&mut s, false), (true, false));
+        s.crash_hint = false;
+        assert_eq!(step(&mut s, false), (false, false));
+        // nothing to offer when it is there by now, no waiting without a hint
+        let mut s = start();
+        s.crash_hint = false;
+        assert_eq!(step(&mut s, true), (false, false));
+        let mut s = Service { ffmpeg_later: true, ..Default::default() };
+        assert_eq!(step(&mut s, false), (false, true));
+    }
+    fn place(o: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        fn look(s: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Vec(v) => v.iter().find_map(|s| look(s, text)),
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            }
+        }
+        o.shapes.iter().find_map(|s| look(&s.shape, text))
+    }
+
+    #[test]
+    fn hint_buttons_react_and_ffmpeg_follows() {
+        const HINT: &str = "Schnittwerk wurde zuletzt nicht normal beendet";
+        for (button, report) in [("Nicht nötig", false), ("Bericht ansehen …", true)] {
+            let mut r = crate::selftest::rig("starthinweis");
+            let s = &mut r.app.x.service;
+            (s.crash_hint, s.show_ffmpeg, s.ffmpeg_later) = (true, false, false);
+            r.frame(vec![]);
+            r.frame(vec![]);
+            let o = r.frame(vec![]);
+            assert!(place(&o, HINT).is_some());
+            let p = place(&o, button).unwrap();
+            r.click(p, egui::PointerButton::Primary, Default::default());
+            r.frame(vec![]);
+            let o = r.frame(vec![]);
+            assert!(place(&o, HINT).is_none(), "{button}: Hinweis noch da");
+            assert_eq!(r.app.x.service.show_report, report, "{button}");
+            assert!(!r.app.x.service.crash_hint);
         }
     }
 }

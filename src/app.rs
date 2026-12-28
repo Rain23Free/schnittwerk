@@ -460,7 +460,7 @@ impl App {
         app.looping = app.prefs.loop_default;
         if !crate::ffmpeg_get::works() {
             app.notify("Zum Lesen und Ausgeben von Videos fehlt noch FFmpeg");
-            app.x.service.show_ffmpeg = true;
+            app.x.service.ffmpeg_later = true;
         }
         app
     }
