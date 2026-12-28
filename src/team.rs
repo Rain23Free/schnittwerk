@@ -38,6 +38,8 @@ pub struct Done {
     pub locked: HashMap<Id, String>,
     pub mine: HashSet<Id>,
     notes: Vec<String>,
+    /// media places found on this computer
+    places: Vec<crate::places::Place>,
     error: Option<String>,
 }
 pub struct Team {
@@ -127,7 +129,8 @@ fn merge_projects(base: &Project, mine: &Project, theirs: &Project, hold: &mut d
     let find = |l: &[Value], id: u64| l.iter().find(|x| id_of(x) == Some(id)).cloned();
     let mut out: Vec<Value> = vec![];
     let mut notes = vec![];
-    let mut next = mine.next_id.max(theirs.next_id);
+    // everybody goes on with numbers of the own range, otherwise two people give the same one
+    let mut next = mine.next_id;
     let mut seen = HashSet::new();
     for x in tt.iter().chain(&mt) {
         let Some(id) = id_of(x) else { continue };
@@ -227,10 +230,11 @@ struct Store {
     alive: Alive,
     mine: HashSet<Id>,
     sid: String,
+    finder: crate::places::Finder,
 }
 impl Store {
     fn new(file: PathBuf, sid: String) -> Store {
-        Store { dir: file.with_extension("team"), file, alive: Default::default(), mine: Default::default(), sid }
+        Store { dir: file.with_extension("team"), file, alive: Default::default(), mine: Default::default(), sid, finder: Default::default() }
     }
     fn lock_file(&self, id: &str) -> PathBuf {
         self.dir.join(format!("sperre-{id}.json"))
@@ -274,7 +278,21 @@ impl Store {
         let s = std::fs::read_to_string(&self.file).map_err(|e| format!("Das gemeinsame Projekt ist nicht erreichbar: {e}"))?;
         Ok((serde_json::from_str(&s).map_err(|e| format!("Das gemeinsame Projekt ist nicht lesbar: {e}"))?, s))
     }
+    /// in the file are the common paths, in the program those of this computer
     fn round(&mut self, base: &mut Project, j: &Job) -> Result<Done, String> {
+        let mut now = j.now.clone();
+        self.finder.common(&mut now, base);
+        let k = Job { now, who: j.who.clone(), leave: j.leave };
+        let mut d = self.common_round(base, &k)?;
+        let mut p = d.merged.take().unwrap_or(k.now);
+        let file = self.file.clone();
+        self.finder.local(&mut p, Some(&file), Some(&j.now));
+        d.merged = (!same(&p, &j.now) || p.timelines.len() != j.now.timelines.len()).then_some(p);
+        d.sent = j.now.clone();
+        d.places = std::mem::take(&mut self.finder.learned);
+        Ok(d)
+    }
+    fn common_round(&mut self, base: &mut Project, j: &Job) -> Result<Done, String> {
         let who = &j.who;
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("Der gemeinsame Ordner ist nicht beschreibbar: {e}"))?;
         std::fs::write(self.dir.join(format!("person-{}.json", self.sid)), serde_json::to_string(who).unwrap_or_default()).map_err(|e| format!("Der gemeinsame Ordner ist nicht beschreibbar: {e}"))?;
@@ -328,6 +346,7 @@ impl Store {
                 let mut out = p.clone();
                 out.modified = now_string();
                 out.jobs.clear();
+                out.next_id = p.next_id.max(disk.next_id);
                 let s = serde_json::to_string(&out).map_err(|e| e.to_string())?;
                 // the previous state is kept every few minutes
                 let b = crate::more_ui::backup_dir(&self.file);
@@ -360,7 +379,7 @@ impl Store {
             }
         }
         people.sort_by(|a: &Person, b| a.name.cmp(&b.name));
-        Ok(Done { sent: j.now.clone(), merged, people, locked, mine: self.mine.clone(), notes, error: None })
+        Ok(Done { sent: j.now.clone(), merged, people, locked, mine: self.mine.clone(), notes, places: vec![], error: None })
     }
     fn leave(&mut self) {
         for id in std::mem::take(&mut self.mine) {
@@ -374,16 +393,17 @@ impl Store {
 
 impl Team {
     /// `start` is the project as it was read from the shared file
-    fn new(file: PathBuf, name: String, start: Project, ctx: Context) -> Team {
+    fn new(file: PathBuf, name: String, start: Project, places: &[crate::places::Place], ctx: Context) -> Team {
         let sid = format!("{:x}{:x}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64));
         let (to, jobs) = channel::<Job>();
         let (tx, from) = channel();
         let (gone, left) = channel();
         let mut s = Store::new(file.clone(), sid.clone());
+        s.finder = crate::places::Finder::new(places);
         std::thread::spawn(move || {
             let mut base = start;
             while let Ok(j) = jobs.recv() {
-                let r = s.round(&mut base, &j).unwrap_or_else(|e| Done { sent: j.now.clone(), merged: None, people: vec![], locked: Default::default(), mine: s.mine.clone(), notes: vec![], error: Some(e) });
+                let r = s.round(&mut base, &j).unwrap_or_else(|e| Done { sent: j.now.clone(), merged: None, people: vec![], locked: Default::default(), mine: s.mine.clone(), notes: vec![], places: vec![], error: Some(e) });
                 let _ = tx.send(r);
                 ctx.request_repaint();
                 if j.leave {
@@ -440,7 +460,7 @@ impl App {
         own_numbers(&mut self.project);
         self.undo_base = self.project.clone();
         self.undo_hash = project_hash(&self.project);
-        self.x.team = Some(Team::new(file, name, start, ctx.clone()));
+        self.x.team = Some(Team::new(file, name, start, &self.prefs.x.places, ctx.clone()));
     }
     /// stores the last changes and says goodbye (waits a short time for it)
     pub fn team_leave(&mut self) {
@@ -453,6 +473,10 @@ impl App {
     }
     pub fn team_off(&mut self) {
         self.team_leave();
+        // new things in my copy must not get numbers of what others made
+        if let Some(p) = self.project_path.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Project>(&s).ok()) {
+            self.project.next_id = self.project.next_id.max(p.next_id);
+        }
         // the common file stays with the others; I go on with a copy
         self.project.ext.collab = false;
         self.project.name = format!("{} (eigene Fassung)", self.project.name);
@@ -491,6 +515,13 @@ impl App {
             }
             for n in d.notes.drain(..) {
                 self.notify(n);
+            }
+            if !d.places.is_empty() {
+                d.places.drain(..).for_each(|p| {
+                    crate::places::add(&mut self.prefs.x.places, p);
+                });
+                self.save_prefs();
+                self.notify("Medien liegen auf diesem Rechner an einem anderen Ort und wurden dort gefunden");
             }
             let t = self.x.team.as_mut().unwrap();
             t.busy = false;
@@ -610,7 +641,7 @@ impl App {
         let mut keep = true;
         ui.set_width(470.0);
         ui.label("Das Projekt liegt in einem Ordner, den alle erreichen (Netzlaufwerk). Änderungen erscheinen nach wenigen Sekunden bei allen. Eine Timeline bearbeitet immer nur eine Person; die anderen sehen zu oder arbeiten an einer Kopie.");
-        ui.label(RichText::new("Die Mediendateien müssen auf allen Rechnern unter demselben Pfad liegen.").color(TXT_DIM));
+        ui.label(RichText::new("Die Mediendateien dürfen auf jedem Rechner woanders liegen: Neben dem Projekt werden sie von selbst gefunden, sonst einmal „Fehlende Medien suchen …“ wählen – das gilt dann nur für diesen Rechner.").color(TXT_DIM));
         ui.add_space(6.0);
         if self.x.team.is_some() {
             let t = self.x.team.as_ref().unwrap();
@@ -817,6 +848,19 @@ mod tests {
             assert_eq!((p.project.timelines[0].master_db, p.project.timelines[1].master_db), (-2.0, -4.0));
         }
         assert_eq!((a.project.current_timeline, b.project.current_timeline), (a.project.timelines[0].id, second));
+        // both add things for a while: nothing gets the number of something else
+        for k in 0..4 {
+            for (p, n) in [(&mut a, "a"), (&mut b, "b")] {
+                let mut m = MediaItem::blank(&format!("{n}{k}"), MediaKind::Generator);
+                m.id = p.project.id();
+                p.project.media.push(m);
+            }
+            step(&mut [&mut a, &mut b]);
+        }
+        for p in [&a, &b] {
+            let ids: HashSet<Id> = p.project.media.iter().map(|m| m.id).collect();
+            assert_eq!((ids.len(), p.project.media.len()), (10, 10), "{:?}", p.project.media.iter().map(|m| &m.name).collect::<Vec<_>>());
+        }
         // undo of the first keeps the work of the second
         let old = { let mut o = a.project.clone(); o.timelines[0].master_db = 0.0; o.timelines[1].master_db = 0.0; o };
         a.undo.push(("x".into(), old));
@@ -853,5 +897,93 @@ mod tests {
         a.release("5");
         assert!(b.lock_file("5").exists(), "fremde Sperre bleibt");
         let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// two real computers in one folder: SW_ROLE a or b, SW_TEAM the folder (see selftest in the sandbox)
+#[cfg(test)]
+mod two_computers {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn one_of_two_computers() {
+        let (role, dir) = (std::env::var("SW_ROLE").unwrap(), PathBuf::from(std::env::var("SW_TEAM").unwrap()));
+        let ctx = Context::default();
+        crate::dlg::set_headless();
+        let file = dir.join("Gemeinsam.swproj");
+        let mut a = App::new(&ctx, Some("x".into()));
+        a.screenshot = None;
+        let begin = Instant::now();
+        // turns the wheel until something is true
+        let until = |a: &mut App, what: &str, sec: u64, f: &mut dyn FnMut(&App) -> bool| {
+            let t = Instant::now();
+            loop {
+                a.poll_team(&ctx);
+                if f(a) {
+                    println!("{:5.1} s {role}: {what} nach {:.1} s", begin.elapsed().as_secs_f32(), t.elapsed().as_secs_f32());
+                    return;
+                }
+                assert!(t.elapsed().as_secs() < sec, "{role}: {what} dauert zu lange: {:?} {:?}", a.x.team.as_ref().and_then(|t| t.error.clone()), a.project.media.iter().map(|m| &m.path).collect::<Vec<_>>());
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        };
+        let me = if role == "a" { 0 } else { 1 };
+        let clip = dir.parent().unwrap().join("Material").join("film.bin");
+        if me == 0 {
+            a.project = Project::new("Gemeinsam");
+            a.project.new_timeline("Zweite");
+            let mut m = MediaItem::blank("film", MediaKind::Video);
+            m.id = a.project.id();
+            m.path = clip.to_string_lossy().to_string();
+            m.file_size = std::fs::metadata(&clip).unwrap().len();
+            a.project.media.push(m);
+            a.project_path = Some(std::env::temp_dir().join(format!("schnittwerk_zwei_{}", std::process::id())).join("Gemeinsam.swproj"));
+            std::fs::create_dir_all(a.project_path.as_ref().unwrap().parent().unwrap()).unwrap();
+            a.after_project_switch();
+            a.team_start(&ctx, &dir, "Anna".into()).unwrap();
+        } else {
+            until(&mut a, "Projektdatei erschienen", 40, &mut |_| file.exists());
+            a.load_project(file.clone());
+            a.prefs.x.team_name = "Bernd".into();
+            a.team_join(&ctx);
+        }
+        let own = a.project.timelines[me].id;
+        a.project.current_timeline = own;
+        until(&mut a, "der andere ist zu sehen", 60, &mut |a| a.x.team.as_ref().and_then(|t| t.state.as_ref()).is_some_and(|s| s.people.len() == 1 && s.mine.contains(&own)));
+        until(&mut a, "Medium liegt hier", 20, &mut |a| a.project.media[0].path == clip.to_string_lossy());
+        // both work at the same time: 25 markers and 25 media each
+        for k in 0..25 {
+            let mut m = MediaItem::blank(&format!("{role}{k}"), MediaKind::Generator);
+            m.id = a.project.id();
+            a.project.media.push(m);
+            a.project.timelines.iter_mut().find(|t| t.id == own).unwrap().master_db = -(k as f32) - 1.0;
+            a.team_save();
+            until(&mut a, "", 3, &mut { let t = Instant::now(); move |_| t.elapsed().as_millis() > 450 });
+        }
+        let all = |a: &App| (0..25).all(|k| ["a", "b"].iter().all(|r| a.project.media.iter().filter(|m| m.name == format!("{r}{k}")).count() == 1)) && a.project.timelines.iter().all(|t| t.master_db == -25.0);
+        until(&mut a, "alles von beiden da", 40, &mut |a| all(a));
+        let mut ids: Vec<Id> = a.project.media.iter().map(|m| m.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 51);
+        let disk: Project = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        println!("gespeicherter Pfad {} · hier {}", disk.media[0].path, a.project.media[0].path);
+        let ready = |r: &str| dir.join(format!("fertig-{r}"));
+        std::fs::write(ready(&role), "").unwrap();
+        until(&mut a, "beide fertig", 40, &mut |_| ready("a").exists() && ready("b").exists());
+        if me == 1 {
+            // the computer goes off without a word
+            println!("b: Absturz");
+            std::process::exit(0);
+        }
+        let other = a.project.timelines[1].id;
+        a.project.current_timeline = other;
+        a.team_save();
+        until(&mut a, "Timeline des Abgestürzten übernommen", 75, &mut |a| a.x.team.as_ref().and_then(|t| t.state.as_ref()).is_some_and(|s| s.mine.contains(&other)));
+        a.tlm().master_db = -3.0;
+        a.team_leave();
+        let disk: Project = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(disk.timelines[1].master_db == -3.0 && disk.media[0].path == clip.to_string_lossy());
+        println!("a: gut");
     }
 }

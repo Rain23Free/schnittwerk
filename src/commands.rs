@@ -134,22 +134,12 @@ impl App {
                 if targets.is_empty() {
                     self.notify("Alle Medien sind verknüpft");
                 } else if let Some(dir) = crate::dlg::file().set_title("Ordner mit den Mediendateien wählen").pick_folder() {
-                    let mut n = 0;
-                    for id in targets {
-                        if let Some(m) = self.project.media_mut(id) {
-                            let fname = std::path::Path::new(&m.path).file_name().map(|f| f.to_os_string());
-                            if let Some(fname) = fname {
-                                let cand = dir.join(&fname);
-                                if cand.exists() {
-                                    m.path = cand.to_string_lossy().to_string();
-                                    m.offline = false;
-                                    n += 1;
-                                }
-                            }
-                        }
+                    if self.x.task.is_some() {
+                        self.notify("Es läuft bereits ein Hintergrundvorgang");
+                        return;
                     }
-                    self.label("Fehlende Medien suchen");
-                    self.notify(format!("{n} Clip(s) neu verknüpft"));
+                    let want: Vec<MediaItem> = targets.iter().filter_map(|id| self.project.media(*id)).filter(|m| !m.path.is_empty()).cloned().collect();
+                    self.x.task = Some(crate::extras::BgTask::spawn("Fehlende Medien suchen", self.page, move |set, cancelled| crate::extras::BgResult::Relinked(crate::places::search(&dir, &want, set, cancelled))));
                 }
             }
             Action::Quit => {
@@ -1621,11 +1611,19 @@ impl App {
         let thr = if self.prefs.x.scene_threshold > 0.0 { self.prefs.x.scene_threshold } else { 0.35 };
         self.busy = Some(("Szenenschnitte werden gesucht …".into(), std::time::Instant::now()));
         std::thread::spawn(move || {
+            let i = crate::media::Input::picture(&m, 180, a, b);
             let out = crate::media::ffmpeg_cmd("ffmpeg")
-                .args(["-v", "info", "-nostdin", "-ss", &format!("{a:.3}"), "-to", &format!("{b:.3}"), "-i", &m.path, "-an", "-vf", &format!("scale=320:-2,select='gt(scene,{thr:.2})',showinfo"), "-f", "null", "-"])
-                .stdin(std::process::Stdio::null())
+                .args(["-v", "info", "-nostdin"])
+                .args(&i.args)
+                .args(["-an", "-vf", &format!("scale=320:-2,select='gt(scene,{thr:.2})',showinfo"), "-f", "null", "-"])
+                .stdin(i.stdin())
                 .stdout(std::process::Stdio::null())
-                .output();
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut c| {
+                    i.send(&mut c);
+                    c.wait_with_output()
+                });
             match out {
                 Ok(o) => {
                     let s = String::from_utf8_lossy(&o.stderr);
@@ -1754,8 +1752,9 @@ impl App {
             return;
         }
         if let Some(job) = self.project.jobs.iter().find(|j| j.status == JobStatus::Queued).cloned() {
-            if !self.frames.ffmpeg_ok {
-                self.notify("FFmpeg fehlt – Rendern nicht möglich");
+            if !crate::ffmpeg_get::works() {
+                self.notify("Zum Ausgeben fehlt noch FFmpeg – der Auftrag bleibt in der Warteschlange");
+                self.x.service.show_ffmpeg = true;
                 self.render_all = false;
                 return;
             }

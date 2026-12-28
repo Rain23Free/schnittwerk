@@ -683,26 +683,52 @@ fn turn(p: Vec<u16>, w: usize, h: usize, o: u16) -> Vec<u16> {
     }
     r
 }
+/// which cells of `n` make each of `d`
+fn plan(n: usize, d: usize) -> Vec<Vec<(usize, f32)>> {
+    let k = n as f32 / d as f32;
+    (0..d)
+        .map(|i| {
+            if k > 1.0 {
+                let (a, b) = (i as f32 * k, (i + 1) as f32 * k);
+                (a as usize..(b.ceil() as usize).min(n)).map(|j| (j, ((j + 1) as f32).min(b) - (j as f32).max(a))).filter(|x| x.1 > 0.0).map(|(j, w)| (j, w / k)).collect()
+            } else {
+                let c = ((i as f32 + 0.5) * k - 0.5).clamp(0.0, (n - 1) as f32);
+                let j = c as usize;
+                vec![(j, 1.0 - c.fract()), ((j + 1).min(n - 1), c.fract())]
+            }
+        })
+        .collect()
+}
+/// the same for finished pictures (four 16 bit values per pixel, the last one full)
+pub fn resize16(s: &[u16], w: usize, h: usize, dw: usize, dh: usize) -> Vec<u16> {
+    let (px, py) = (plan(w, dw), plan(h, dh));
+    let mut o = vec![65535u16; dw * dh * 4];
+    rows(&mut o, dw * 4, |y, r| {
+        let mut sum = vec![[0f32; 3]; dw];
+        for (j, ky) in &py[y] {
+            let line = &s[j * w * 4..][..w * 4];
+            for (o, p) in sum.iter_mut().zip(&px) {
+                for (i, kx) in p {
+                    let k = kx * ky;
+                    for c in 0..3 {
+                        o[c] += line[i * 4 + c] as f32 * k;
+                    }
+                }
+            }
+        }
+        for (o, v) in r.chunks_exact_mut(4).zip(&sum) {
+            for c in 0..3 {
+                o[c] = (v[c] + 0.5) as u16;
+            }
+        }
+    });
+    o
+}
 /// area average when shrinking, linear when growing
 fn resize(s: &[[f32; 3]], w: usize, h: usize, dw: usize, dh: usize) -> Vec<[f32; 3]> {
     if (w, h) == (dw, dh) {
         return s.to_vec();
     }
-    let plan = |n: usize, d: usize| -> Vec<Vec<(usize, f32)>> {
-        let k = n as f32 / d as f32;
-        (0..d)
-            .map(|i| {
-                if k > 1.0 {
-                    let (a, b) = (i as f32 * k, (i + 1) as f32 * k);
-                    (a as usize..(b.ceil() as usize).min(n)).map(|j| (j, ((j + 1) as f32).min(b) - (j as f32).max(a))).filter(|x| x.1 > 0.0).map(|(j, w)| (j, w / k)).collect()
-                } else {
-                    let c = ((i as f32 + 0.5) * k - 0.5).clamp(0.0, (n - 1) as f32);
-                    let j = c as usize;
-                    vec![(j, 1.0 - c.fract()), ((j + 1).min(n - 1), c.fract())]
-                }
-            })
-            .collect()
-    };
     let (px, py) = (plan(w, dw), plan(h, dh));
     let mut a = vec![[0f32; 3]; dw * h];
     rows(&mut a, dw, |y, r| {

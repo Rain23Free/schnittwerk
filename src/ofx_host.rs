@@ -280,7 +280,19 @@ get_n!(get_int_n, i32, get_int);
 extern "C" fn prop_reset(h: P, k: S) -> i32 {
     unsafe {
         let Some(p) = props(h) else { return BAD_HANDLE };
-        p.0.lock().unwrap().remove(&st(k));
+        // back to the default: lists are empty but still known (plugins ask for their length next)
+        let mut m = p.0.lock().unwrap();
+        let Some(e) = m.get_mut(&st(k)) else { return UNKNOWN };
+        let list = st(k).starts_with("OfxParamPropChoice");
+        e.truncate(if list { 0 } else { e.len() });
+        for v in e.iter_mut() {
+            *v = match v {
+                V::P(_) => V::P(0),
+                V::S(_) => V::S(CString::default()),
+                V::D(_) => V::D(0.0),
+                V::I(_) => V::I(0),
+            };
+        }
     }
     OK
 }
@@ -605,6 +617,9 @@ extern "C" fn clip_image(h: P, t: f64, _r: *const [f64; 4], o: *mut P) -> i32 {
             },
             _ => return FAILED,
         };
+        if data == 0 {
+            return FAILED;
+        }
         let p = Box::new(Props::default());
         p.s("OfxPropType", "OfxTypeImage");
         p.p("OfxImagePropData", data);
@@ -1251,6 +1266,16 @@ struct Plugin {
 struct Inst {
     e: Box<Effect>,
     size: (i32, i32),
+    /// the last picture it worked on, for buttons like "analyse this picture"
+    seen: Option<Seen>,
+}
+struct Seen {
+    t: f64,
+    w: i32,
+    h: i32,
+    scale: f64,
+    order: u64,
+    data: Vec<u64>,
 }
 pub fn binary(bundle: &str) -> std::path::PathBuf {
     let p = std::path::PathBuf::from(bundle);
@@ -1318,7 +1343,16 @@ impl Host {
             return Ok(());
         }
         let bin = binary(&self.file);
-        let lib = libloading::os::windows::Library::load_with_flags(&bin, 8).map_err(|e| format!("lässt sich nicht laden: {e}"))?;
+        let lib = libloading::os::windows::Library::load_with_flags(&bin, 8).map_err(|e| {
+            use std::error::Error;
+            match e.source().and_then(|s| s.downcast_ref::<std::io::Error>()).and_then(|s| s.raw_os_error()) {
+                Some(126) => "lässt sich nicht laden: Windows fehlt ein Baustein, den es braucht – meist „Microsoft Visual C++ Redistributable (x64)“, kostenlos bei Microsoft".to_string(),
+                Some(193) => "ist nicht für dieses Windows gebaut".into(),
+                Some(5) => "darf nicht geöffnet werden (Zugriff verweigert)".into(),
+                Some(n) => format!("lässt sich nicht laden (Windows-Fehler {n})"),
+                None => format!("lässt sich nicht laden: {e}"),
+            }
+        })?;
         let n: i32 = {
             let f = lib.get::<extern "C" fn() -> i32>(b"OfxGetNumberOfPlugins").map_err(|_| "ist kein OFX-Plugin")?;
             f()
@@ -1456,7 +1490,7 @@ impl Host {
                 }
                 self.prefs(p, &e);
                 let out = json!({ "params": Self::params(&e) });
-                self.inst.insert(i, Inst { e, size: (f("w") as i32, f("h") as i32) });
+                self.inst.insert(i, Inst { e, size: (f("w") as i32, f("h") as i32), seen: None });
                 Ok(out)
             }
             "drop" => {
@@ -1469,6 +1503,10 @@ impl Host {
             "edit" => {
                 let p = self.open.as_ref().ok_or("nicht geöffnet")?;
                 let i = self.inst.get(&c["i"].as_u64().unwrap_or(0)).ok_or("keine Instanz")?;
+                *JOB.lock().unwrap() = Some(match &i.seen {
+                    Some(s) => Job { w: s.w, h: s.h, scale: s.scale, time: s.t, src: vec![(s.t, s.data.as_ptr() as usize)], last: f("t").max(s.t), ..Default::default() },
+                    None => Job { w: i.size.0, h: i.size.1, scale: 1.0, time: f("t"), last: f("t"), ..Default::default() },
+                });
                 let mut n = Self::set_vals(&i.e, &c["v"]);
                 let press = s("press");
                 if !press.is_empty() {
@@ -1529,8 +1567,24 @@ impl Host {
             return Err("gemeinsamer Speicher zu klein".into());
         }
         let base = sh.ptr as usize;
+        let id = c["i"].as_u64().unwrap_or(0);
+        // the newest pictures of a few effects are kept
+        if let Some(k) = times.iter().position(|x| *x == t).filter(|_| c["live"].as_bool().unwrap_or(false) || self.inst.get(&id).is_some_and(|i| i.seen.is_none())) {
+            let order = self.inst.values().filter_map(|i| i.seen.as_ref()).map(|s| s.order).max().unwrap_or(0) + 1;
+            if self.inst.values().filter(|i| i.seen.is_some()).count() >= 12 {
+                if let Some(i) = self.inst.values_mut().filter(|i| i.seen.is_some()).min_by_key(|i| i.seen.as_ref().map(|s| s.order)) {
+                    i.seen = None;
+                }
+            }
+            if let Some(i) = self.inst.get_mut(&id) {
+                let mut data = i.seen.take().map(|s| s.data).unwrap_or_default();
+                data.resize(size / 8, 0);
+                std::ptr::copy_nonoverlapping((base + size * (k + 1)) as *const u8, data.as_mut_ptr() as *mut u8, size);
+                i.seen = Some(Seen { t, w, h, scale, order, data });
+            }
+        }
         let p = self.open.as_ref().ok_or("nicht geöffnet")?;
-        let i = self.inst.get_mut(&c["i"].as_u64().unwrap_or(0)).ok_or("keine Instanz")?;
+        let i = self.inst.get_mut(&id).ok_or("keine Instanz")?;
         let canon = (w as f64 / scale, h as f64 / scale);
         if i.size != (canon.0.round() as i32, canon.1.round() as i32) {
             for k in ["OfxImageEffectPropProjectSize", "OfxImageEffectPropProjectExtent"] {
@@ -1690,5 +1744,23 @@ pub fn run(file: &str) {
         if out.write_all(format!("{r}\n").as_bytes()).and_then(|_| out.flush()).is_err() {
             std::process::exit(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// plugins empty a list and then ask how long it is before they fill it again
+    #[test]
+    fn an_emptied_list_is_still_known() {
+        let (p, k, mut n) = (Props::default(), cs("OfxParamPropChoiceOption"), -1);
+        assert_eq!((prop_dim(p.handle(), k.as_ptr(), &mut n), n), (UNKNOWN, 0));
+        for i in 0..3 {
+            set_str(p.handle(), k.as_ptr(), i, cs("x").as_ptr());
+        }
+        assert_eq!((prop_reset(p.handle(), k.as_ptr()), prop_dim(p.handle(), k.as_ptr(), &mut n), n), (OK, OK, 0));
+        set_str(p.handle(), k.as_ptr(), n, cs("neu").as_ptr());
+        assert_eq!(p.strs("OfxParamPropChoiceOption"), ["neu"]);
+        assert_eq!(prop_reset(p.handle(), cs("gibtsnicht").as_ptr()), UNKNOWN);
     }
 }

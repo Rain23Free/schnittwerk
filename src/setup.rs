@@ -114,6 +114,8 @@ enum Job {
 struct Shared {
     step: Mutex<Step>,
     stop: AtomicBool,
+    /// something to add at the end
+    note: Mutex<String>,
 }
 impl Shared {
     fn say(&self, t: &str, share: Option<f32>) {
@@ -296,6 +298,10 @@ fn remove(dir: &Path, settings: bool, s: &Shared) -> Result<(), String> {
         win::icons_changed();
     }
     let _ = std::fs::remove_dir_all(crate::update::folder());
+    // our own copy of FFmpeg, and the folder around it when nothing else is in it
+    let f = crate::ffmpeg_get::folder();
+    let _ = std::fs::remove_dir_all(&f);
+    let _ = f.parent().map(std::fs::remove_dir);
     if settings {
         let d = crate::app::data_dir();
         for f in SETTINGS {
@@ -368,6 +374,7 @@ pub fn run(args: &[String]) -> bool {
     }
     let mut w = Window {
         ffmpeg: Default::default(),
+        get_ffmpeg: true,
         old: installed(),
         dir: folder(),
         desktop: true,
@@ -380,7 +387,7 @@ pub fn run(args: &[String]) -> bool {
     if matches!(w.job, Job::Install { .. }) {
         let f = w.ffmpeg.clone();
         std::thread::spawn(move || {
-            let ok = crate::media::ffmpeg_cmd("ffmpeg").arg("-version").output().is_ok();
+            let ok = crate::ffmpeg_get::look();
             *f.lock().unwrap() = Some(ok);
         });
     }
@@ -445,6 +452,8 @@ struct Window {
     job: Job,
     shared: Arc<Shared>,
     ffmpeg: Arc<Mutex<Option<bool>>>,
+    /// fetch FFmpeg as well when it is missing
+    get_ffmpeg: bool,
     old: Option<String>,
     dir: PathBuf,
     desktop: bool,
@@ -457,8 +466,10 @@ impl Window {
     fn go(&mut self) {
         self.begin = Instant::now();
         self.shared.stop.store(false, Ordering::Relaxed);
+        self.shared.note.lock().unwrap().clear();
         self.shared.say("Es geht los …", None);
         let (s, job, dir, desktop) = (self.shared.clone(), self.job.clone(), self.dir.clone(), self.desktop);
+        let extra = self.get_ffmpeg && *self.ffmpeg.lock().unwrap() == Some(false) && job == (Job::Install { update: false });
         // an update leaves the desktop as it is
         let desktop = desktop && job == (Job::Install { update: false });
         std::thread::spawn(move || {
@@ -467,6 +478,11 @@ impl Window {
                 Job::Remove { dir, settings } => remove(dir, *settings, &s),
                 Job::Uninstall => Ok(()),
             };
+            if r.is_ok() && extra {
+                if let Err(e) = crate::ffmpeg_get::get(&s.stop, &|t, k| s.say(&t, k)) {
+                    *s.note.lock().unwrap() = if s.stop.load(Ordering::Relaxed) { "FFmpeg wurde nicht geladen.".into() } else { format!("Nur FFmpeg fehlt noch: {e}") };
+                }
+            }
             *s.step.lock().unwrap() = match r {
                 Ok(()) => Step::Done,
                 Err(e) => Step::Failed(e),
@@ -585,10 +601,8 @@ impl eframe::App for Window {
                     ui.checkbox(&mut self.desktop, "Symbol auf dem Desktop");
                     if *self.ffmpeg.lock().unwrap() == Some(false) {
                         ui.add_space(10.0);
-                        ui.colored_label(Color32::from_rgb(240, 180, 90), "Zum Lesen und Ausgeben von Videos fehlt noch das kostenlose Werkzeug „ffmpeg“. Es muss über den Suchpfad (PATH) erreichbar sein.");
-                        if ui.button("Seite mit ffmpeg öffnen").on_hover_text("https://ffmpeg.org/download.html").clicked() {
-                            crate::report::open_page("https://ffmpeg.org/download.html");
-                        }
+                        ui.checkbox(&mut self.get_ffmpeg, "FFmpeg mit einrichten – ohne lassen sich keine Videos lesen");
+                        ui.label(RichText::new(crate::ffmpeg_get::ABOUT).size(12.0).color(Color32::from_gray(160)));
                     }
                 }
                 Step::Work(t, share) => {
@@ -607,6 +621,12 @@ impl eframe::App for Window {
                     if !removing {
                         ui.add_space(6.0);
                         ui.label("Es steht im Startmenü. Entfernen lässt es sich in den Windows-Einstellungen unter „Installierte Apps“.");
+                        let note = self.shared.note.lock().unwrap().clone();
+                        if !note.is_empty() {
+                            ui.add_space(8.0);
+                            ui.colored_label(Color32::from_rgb(240, 180, 90), note);
+                            ui.label("Schnittwerk bietet das beim Start noch einmal an.");
+                        }
                     }
                 }
                 Step::Failed(e) => {

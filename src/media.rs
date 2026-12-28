@@ -16,17 +16,29 @@ pub struct Frame {
     pub deep: Vec<u16>,
 }
 
+/// 16 to 8 bit, large pictures on several threads
+fn narrow(deep: &[u16]) -> Vec<u8> {
+    let mut out = vec![0u8; deep.len()];
+    let per = deep.len().div_ceil(8).max(100_000);
+    std::thread::scope(|s| {
+        for (o, i) in out.chunks_mut(per).zip(deep.chunks(per)) {
+            s.spawn(move || o.iter_mut().zip(i).for_each(|(o, v)| *o = ((*v as u32 * 255 + 32767) / 65535) as u8));
+        }
+    });
+    out
+}
+
 impl Frame {
     pub fn new(w: usize, h: usize) -> Self {
         Frame { w, h, rgba: vec![0; w * h * 4], deep: vec![] }
     }
     pub fn of16(w: usize, h: usize, deep: Vec<u16>) -> Self {
-        let rgba = deep.iter().map(|v| ((*v as u32 * 255 + 32767) / 65535) as u8).collect();
+        let rgba = narrow(&deep);
         Frame { w, h, rgba, deep }
     }
     fn from16(w: usize, h: usize, bytes: &[u8]) -> Self {
         let deep: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let rgba = deep.iter().map(|v| ((*v as u32 * 255 + 32767) / 65535) as u8).collect();
+        let rgba = narrow(&deep);
         Frame { w, h, rgba, deep }
     }
 }
@@ -81,6 +93,11 @@ fn tags_of(space: &str, range: &str, pix: &str, height: u64) -> ColorTags {
 }
 
 pub fn ffmpeg_cmd(name: &str) -> Command {
+    hidden(&if name.starts_with("ff") { crate::ffmpeg_get::path(name) } else { name.into() })
+}
+/// a program without a window of its own
+pub fn hidden(name: &std::path::Path) -> Command {
+    #[allow(unused_mut)]
     let mut c = Command::new(name);
     #[cfg(windows)]
     {
@@ -177,8 +194,21 @@ pub fn probe(path: &str) -> Result<MediaItem, String> {
         }
         return Ok(m);
     }
-    if ext == "braw" || ext == "r3d" {
-        return Err(format!("{}: {} lässt sich nur mit der Software des Kameraherstellers lesen. Bitte dort als CinemaDNG oder ProRes ausgeben.", m.name, if ext == "braw" { "Blackmagic RAW" } else { "REDCODE RAW" }));
+    if ext == "braw" {
+        let i = crate::braw::Clip::open(path).map_err(|e| format!("{}: {e}", m.name))?.info();
+        if i.w == 0 || i.h == 0 || i.count == 0 || i.fps <= 0.0 {
+            return Err(format!("{}: enthält kein Bild", m.name));
+        }
+        m.ext.raw = Some(RawDev::default());
+        (m.width, m.height, m.has_video, m.fps, m.duration) = (i.w, i.h, true, i.fps, i.count as f64 / i.fps);
+        m.codec = if i.camera.is_empty() { "Blackmagic RAW".into() } else { format!("Blackmagic RAW · {}", i.camera) };
+        if i.channels > 0 {
+            (m.has_audio, m.audio_channels, m.sample_rate, m.audio_codec) = (true, i.channels, i.rate, "pcm".into());
+        }
+        return Ok(m);
+    }
+    if ext == "r3d" {
+        return Err(format!("{}: REDCODE RAW lässt sich nur mit der Software von RED lesen. Bitte dort (REDCINE-X PRO, kostenlos) oder in DaVinci Resolve als ProRes oder CinemaDNG ausgeben.", m.name));
     }
     if IMAGE_EXT.contains(&ext.as_str()) && ext != "exr" && ext != "dpx" {
         if let Ok((w, h)) = image::image_dimensions(path) {
@@ -359,11 +389,14 @@ pub struct StreamDecoder {
     keep: usize,
     /// pictures of a RAW recording
     files: Vec<std::path::PathBuf>,
+    braw: Option<crate::braw::Clip>,
+    /// number of pictures of a RAW recording, 0 = not looked yet
+    count: i64,
 }
 
 impl StreamDecoder {
     pub fn new(spec: DecodeSpec) -> Self {
-        StreamDecoder { spec, child: None, deep: false, next: 0, recent: Default::default(), keep: 4, files: vec![] }
+        StreamDecoder { spec, child: None, deep: false, next: 0, recent: Default::default(), keep: 4, files: vec![], braw: None, count: 0 }
     }
     fn start(&mut self, i: i64) {
         self.stop();
@@ -432,17 +465,31 @@ impl StreamDecoder {
     /// develops picture `i` of a RAW recording
     fn raw_at(&mut self, i: i64) -> Option<(i64, Arc<Frame>)> {
         let r = self.spec.raw.clone()?;
-        if self.files.is_empty() {
-            self.files = crate::dng::sequence(&self.spec.path);
+        if self.count == 0 {
+            if ext_of(&self.spec.path) == "braw" {
+                self.braw = crate::braw::Clip::open(&self.spec.path).ok();
+                self.count = self.braw.as_ref().map_or(0, |b| b.info().count as i64);
+            } else {
+                self.files = crate::dng::sequence(&self.spec.path);
+                self.count = self.files.len() as i64;
+            }
+            if self.count == 0 {
+                return None;
+            }
         }
-        let i = i.clamp(0, self.files.len() as i64 - 1);
+        let i = i.clamp(0, self.count - 1);
         if let Some(f) = self.recent.iter().find(|f| f.0 == i) {
             return Some(f.clone());
         }
         // damaged picture: the one before stays
-        let f = match crate::dng::read(&self.files[i as usize].to_string_lossy()) {
-            Ok(d) => Arc::new(d.develop(&r, self.spec.w, self.spec.h)),
-            Err(_) => self.recent.back()?.1.clone(),
+        let (w, h) = (self.spec.w, self.spec.h);
+        let new = match &mut self.braw {
+            Some(b) => b.frame(i as u64, &r, w, h),
+            None => crate::dng::read(&self.files[i as usize].to_string_lossy()).ok().map(|d| d.develop(&r, w, h)),
+        };
+        let f = match new {
+            Some(f) => Arc::new(f),
+            None => self.recent.back()?.1.clone(),
         };
         self.recent.push_back((i, f.clone()));
         while self.recent.len() > 4 {
@@ -484,7 +531,7 @@ impl StreamDecoder {
     /// read the next frame in sequence (for prefetch), returns its number
     pub fn prefetch_next(&mut self) -> Option<(i64, Arc<Frame>)> {
         if self.spec.raw.is_some() {
-            if self.files.is_empty() || self.next >= self.files.len() as i64 {
+            if self.next >= self.count {
                 return None;
             }
             return self.raw_at(self.next);
@@ -520,15 +567,14 @@ struct WorkerShared {
 pub struct FrameService {
     workers: Mutex<HashMap<StreamKey, Arc<WorkerShared>>>,
     images: Mutex<HashMap<Id, Option<Arc<Frame>>>>,
-    pub ffmpeg_ok: bool,
 }
 
 impl FrameService {
     pub fn new() -> Arc<Self> {
+        crate::ffmpeg_get::look();
         Arc::new(FrameService {
             workers: Mutex::new(HashMap::new()),
             images: Mutex::new(HashMap::new()),
-            ffmpeg_ok: ffmpeg_available(),
         })
     }
 
@@ -612,6 +658,15 @@ impl FrameService {
             keep
         });
         self.forget_image(id);
+    }
+
+    /// after FFmpeg has been installed: everything is tried once more
+    pub fn forget_all(&self) {
+        self.workers.lock().unwrap().drain().for_each(|(_, s)| {
+            *s.quit.lock().unwrap() = true;
+            s.cv.notify_one();
+        });
+        self.images.lock().unwrap().clear();
     }
 
     pub fn forget_image(&self, id: Id) {
@@ -857,6 +912,11 @@ impl AudioCache {
         self.cv.notify_one();
         None
     }
+    /// files that could not be read are tried once more
+    pub fn retry(&self) {
+        let busy = self.busy.lock().unwrap();
+        self.bufs.lock().unwrap().retain(|k, v| v.is_some() || busy.contains(k));
+    }
     pub fn insert(&self, id: Id, buf: AudioBuf) {
         self.bufs.lock().unwrap().insert(id, Some(Arc::new(buf)));
     }
@@ -865,7 +925,81 @@ impl AudioCache {
     }
 }
 
+/// colour temperature the camera was set to
+pub fn shot_kelvin(path: &str) -> Option<f64> {
+    if ext_of(path) == "braw" {
+        crate::braw::Clip::open(path).ok()?.shot_kelvin()
+    } else {
+        crate::dng::read(path).ok().map(|d| d.shot_kelvin())
+    }
+}
+
+const RGB_TAG: &str = ",scale=out_color_matrix=bt709:out_range=limited,setparams=colorspace=bt709";
+/// what FFmpeg reads for a medium: the file itself, or developed pictures and sound of a RAW recording
+pub struct Input {
+    pub args: Vec<String>,
+    /// tells the encoder which colour matrix the picture has (after the other filters)
+    pub tag: String,
+    feed: Option<Box<dyn FnOnce(std::process::ChildStdin) + Send>>,
+}
+impl Input {
+    pub fn picture(m: &MediaItem, max_h: usize, from: f64, to: f64) -> Input {
+        let s = |x: &str| x.to_string();
+        if m.ext.raw.is_none() || m.kind != MediaKind::Video {
+            let mut args = vec![];
+            if from > 0.0 || to < m.duration {
+                args.extend([s("-ss"), format!("{from:.3}"), s("-to"), format!("{to:.3}")]);
+            }
+            args.extend([s("-i"), m.path.clone()]);
+            let x = color_tags(&m.path).matrix;
+            // colours without a matrix (RGB) get the usual one
+            let tag = if x.is_empty() { RGB_TAG.into() } else { format!(",setparams=colorspace={}", if x == "bt2020" { "bt2020nc" } else { x }) };
+            return Input { args, tag, feed: None };
+        }
+        let (w, h) = fit_size(m.width, m.height, usize::MAX / 4, max_h);
+        let mut d = StreamDecoder::new(DecodeSpec::new(m, w, h));
+        let args = vec![s("-f"), s("rawvideo"), s("-pix_fmt"), s("rgba64le"), s("-s"), format!("{w}x{h}"), s("-r"), format!("{:.6}", d.spec.fps), s("-i"), s("-")];
+        let (a, b) = (d.index(from), ((to.min(m.duration) * d.spec.fps).round() as i64));
+        let feed = Box::new(move |mut out: std::process::ChildStdin| {
+            use std::io::Write;
+            for i in a..b {
+                let Some((_, f)) = d.raw_at(i) else { return };
+                if out.write_all(bytemuck::cast_slice(&f.deep)).is_err() {
+                    return;
+                }
+            }
+        });
+        Input { args, tag: RGB_TAG.into(), feed: Some(feed) }
+    }
+    pub fn sound(m: &MediaItem) -> Input {
+        let s = |x: &str| x.to_string();
+        if ext_of(&m.path) != "braw" {
+            return Input { args: vec![s("-i"), m.path.clone()], tag: String::new(), feed: None };
+        }
+        let p = m.path.clone();
+        let feed = Box::new(move |mut out: std::process::ChildStdin| {
+            use std::io::Write;
+            if let Some(b) = decode_audio(&p) {
+                let _ = out.write_all(bytemuck::cast_slice(&b.samples));
+            }
+        });
+        Input { args: ["-f", "s16le", "-ac", "2", "-ar", "48000", "-i", "-"].map(s).to_vec(), tag: String::new(), feed: Some(feed) }
+    }
+    pub fn stdin(&self) -> Stdio {
+        if self.feed.is_some() { Stdio::piped() } else { Stdio::null() }
+    }
+    /// starts sending; ends by itself when FFmpeg ends
+    pub fn send(self, c: &mut Child) {
+        if let (Some(f), Some(i)) = (self.feed, c.stdin.take()) {
+            std::thread::spawn(move || f(i));
+        }
+    }
+}
+
 pub fn decode_audio(path: &str) -> Option<AudioBuf> {
+    if ext_of(path) == "braw" {
+        return crate::braw::Clip::open(path).ok()?.sound().filter(|s| !s.is_empty()).map(make_audio_buf);
+    }
     let out = ffmpeg_cmd("ffmpeg")
         .args(["-v", "quiet", "-nostdin", "-i", path, "-vn", "-ac", "2", "-ar", "48000", "-f", "s16le", "-"])
         .stdin(Stdio::null())

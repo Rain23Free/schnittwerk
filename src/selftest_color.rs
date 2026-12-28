@@ -174,3 +174,68 @@ fn ai_mask_limits_the_grade_and_the_export_checks_it() {
     }
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// working copy, stabilising and scene search read a RAW recording like the picture does
+#[test]
+fn raw_recordings_reach_ffmpeg() {
+    let d = dir("rawff");
+    for i in 0..12 {
+        let v = if i < 6 { 0.08 } else { 0.5 };
+        let b = crate::dng::tests::build(320, 240, 12, true, false, false, Some(24.0), |x, _| [v + 0.2 * (x / 40 % 2) as f64 * v; 3]);
+        std::fs::write(d.join(format!("B001_{:06}.dng", i + 1)), b).unwrap();
+    }
+    let mut list = vec![d.join("B001_000001.dng").to_string_lossy().to_string()];
+    list.extend(crate::braw::tests::example());
+    for path in list {
+        let m = crate::media::probe(&path).unwrap();
+        assert!(m.ext.raw.is_some() && m.kind == MediaKind::Video, "{path}");
+        let dst = d.join("proxy.mp4").to_string_lossy().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = crate::tools::start_proxies(vec![(1, m.clone(), dst.clone())], tx);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(20)).is_ok(), "{:?}", job.progress.lock().unwrap().error);
+        let p = crate::media::probe(&dst).unwrap();
+        assert!((p.duration - m.duration).abs() < 0.06, "{} {}", p.duration, m.duration);
+        // same colours in the working copy
+        let (w, h) = crate::media::fit_size(m.width, m.height, 320, 180);
+        let look = |m: &MediaItem, t: f64| {
+            let f = crate::media::StreamDecoder::new(crate::media::DecodeSpec::new(m, w, h)).frame_at(t).unwrap();
+            let v: Vec<f64> = if f.deep.is_empty() { f.rgba.iter().map(|x| *x as f64 / 255.0).collect() } else { f.deep.iter().map(|x| *x as f64 / 65535.0).collect() };
+            let n = v.len() as f64 / 4.0;
+            [0, 1, 2].map(|k| v.iter().skip(k).step_by(4).sum::<f64>() / n)
+        };
+        for t in [0.0, m.duration - 0.5 / m.fps] {
+            let (a, b) = (look(&m, t), look(&p, t));
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() < 0.012, "{path} {t}: {a:?} {b:?}");
+            }
+        }
+        // scene search
+        let i = crate::media::Input::picture(&m, 180, 0.0, m.duration);
+        let mut c = ffmpeg_cmd("ffmpeg").args(["-v", "info", "-nostdin"]).args(&i.args).args(["-vf", "select='gt(scene,0.2)',showinfo", "-f", "null", "-"]).stdin(i.stdin()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        i.send(&mut c);
+        let o = String::from_utf8_lossy(&c.wait_with_output().unwrap().stderr).to_string();
+        assert_eq!(o.contains("pts_time:0.25"), path.ends_with(".dng"), "{o}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn braw_in_a_project() {
+    let Some(path) = crate::braw::tests::example() else { return };
+    let mut p = Project::new("x");
+    let mut m = crate::media::probe(&path).unwrap();
+    m.id = p.id();
+    p.media.push(m.clone());
+    let c = crate::edit_ops::new_clip(&mut p, &m, 0, 2, 0.0);
+    p.timeline_mut().unwrap().video[0].clips.push(c);
+    let shot = |p: &Project| {
+        let i = Renderer::new(p, 640, 360, RenderOpts::default()).render(p.timeline().unwrap(), 1, &mut ExportSources::new(640, 360));
+        let n = i.px.len() as f32;
+        [0, 1, 2].map(|k| i.px.iter().map(|q| q[k]).sum::<f32>() / n)
+    };
+    let a = shot(&p);
+    p.media[0].ext.raw.as_mut().unwrap().exposure = 1.0;
+    let b = shot(&p);
+    println!("BRAW im Projekt {a:?} heller {b:?}");
+    assert!(a[1] > 0.02 && b[1] > a[1] * 1.15);
+}

@@ -51,10 +51,10 @@ pub fn folder() -> PathBuf {
 }
 
 /// Windows' own curl: checks certificates with the system's list, goes through proxies.
-fn curl(url: &str) -> std::process::Command {
+pub fn curl(url: &str) -> std::process::Command {
     let dir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let mut c = std::process::Command::new(PathBuf::from(dir).join("System32").join("curl.exe"));
-    let proto = if test_server().is_some() { "=http" } else { "=https" };
+    let proto = if url.starts_with("http://127.0.0.1:") { "=http" } else { "=https" };
     c.args(["-sSL", "--fail", "--connect-timeout", "10", "--proto", proto, "--proto-redir", proto, "-A", "Schnittwerk"]).arg(url);
     #[cfg(windows)]
     {
@@ -65,7 +65,7 @@ fn curl(url: &str) -> std::process::Command {
     c
 }
 
-fn why(code: Option<i32>) -> String {
+pub fn why(code: Option<i32>) -> String {
     match code {
         Some(6 | 7) => "Keine Verbindung zum Internet.",
         Some(22) => "GitHub antwortet gerade nicht wie erwartet. Bitte später noch einmal versuchen.",
@@ -262,32 +262,38 @@ fn fetch(r: &Release, state: &Mutex<State>, stop: &AtomicBool) -> Result<PathBuf
     std::fs::create_dir_all(&dir).map_err(|e| format!("Der Ordner für das Update lässt sich nicht anlegen: {e}"))?;
     let (part, file) = (dir.join("laden.tmp"), dir.join("Schnittwerk-Setup.exe"));
     let begin = Instant::now();
+    download(&r.url, r.size, &r.sha, &part, stop, &|n| *state.lock().unwrap() = State::Loading(r.clone(), n, begin))?;
+    std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// loads `url` into `part` and checks it; `tell` gets the bytes so far
+pub fn download(url: &str, size: u64, sha: &str, part: &std::path::Path, stop: &AtomicBool, tell: &dyn Fn(u64)) -> Result<(), String> {
     // less than 1 KB/s for 30 s: given up
-    let mut c = curl(&r.url).args(["--speed-limit", "1000", "--speed-time", "30", "-o"]).arg(&part).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let mut c = curl(url).args(["--speed-limit", "1000", "--speed-time", "30", "-o"]).arg(part).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(|e| e.to_string())?;
     crate::tie::tie(&c);
     let end = loop {
         if let Some(s) = c.try_wait().map_err(|e| e.to_string())? {
             break s;
         }
-        let n = std::fs::metadata(&part).map_or(0, |m| m.len());
-        if stop.load(Ordering::Relaxed) || n > r.size + 1_000_000 {
+        let n = std::fs::metadata(part).map_or(0, |m| m.len());
+        if stop.load(Ordering::Relaxed) || n > size + 1_000_000 {
             let _ = c.kill();
             let _ = c.wait();
-            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(part);
             return Err("Der Abruf wurde abgebrochen.".into());
         }
-        *state.lock().unwrap() = State::Loading(r.clone(), n, begin);
+        tell(n);
         std::thread::sleep(Duration::from_millis(100));
     };
     if !end.success() {
         return Err(why(end.code()));
     }
-    if sha256(&part).map_err(|e| e.to_string())? != r.sha {
-        let _ = std::fs::remove_file(&part);
+    if sha256(part).map_err(|e| e.to_string())? != sha {
+        let _ = std::fs::remove_file(part);
         return Err("Die geladene Datei ist beschädigt oder verändert (Prüfsumme falsch). Sie wurde gelöscht. Bitte noch einmal versuchen.".into());
     }
-    std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
-    Ok(file)
+    Ok(())
 }
 
 #[cfg(test)]

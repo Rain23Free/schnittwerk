@@ -35,9 +35,11 @@ static OfxStatus mainEntry(const char *act, const void *hnd, OfxPropertySetHandl
     def(s, kOfxParamTypeDouble, "master", "Gesamt", &p); P->propSetDouble(p, kOfxParamPropDefault, 0, 1.0); P->propSetDouble(p, kOfxParamPropDisplayMin, 0, 0.0); P->propSetDouble(p, kOfxParamPropDisplayMax, 0, 2.0);
     def(s, kOfxParamTypeChoice, "mode", "Art", &p); P->propSetString(p, kOfxParamPropChoiceOption, 0, "Normal"); P->propSetString(p, kOfxParamPropChoiceOption, 1, "Negativ"); P->propSetString(p, kOfxParamPropChoiceOption, 2, "Absturz");
     def(s, kOfxParamTypeBoolean, "blend", "Mit n\xc3\xa4""chstem Bild mischen", &p); P->propSetInt(p, kOfxParamPropDefault, 0, 0);
-    def(s, kOfxParamTypePushButton, "half", "Halbieren", &p); def(s, kOfxParamTypeString, "note", "Notiz", &p); P->propSetString(p, kOfxParamPropDefault, 0, "leer"); return kOfxStatOK; }
+    def(s, kOfxParamTypePushButton, "half", "Halbieren", &p); def(s, kOfxParamTypePushButton, "look", "Bild ansehen", &p); def(s, kOfxParamTypeString, "note", "Notiz", &p); P->propSetString(p, kOfxParamPropDefault, 0, "leer"); return kOfxStatOK; }
   if (!strcmp(act, kOfxActionInstanceChanged)) { char *n; P->propGetString(in, kOfxPropName, 0, &n);
     if (!strcmp(n, "half")) { E->getParamSet(e, &s); A->paramGetHandle(s, "master", &h, 0); double v; A->paramGetValue(h, &v); A->paramSetValue(h, v * 0.5); A->paramGetHandle(s, "gain", &h, 0); A->paramSetValue(h, 0.25, 0.5, 0.75); A->paramGetHandle(s, "note", &h, 0); A->paramSetValue(h, "halbiert"); M->message(e, kOfxMessageMessage, "x", "Wert %s %d %.1f", "neu", 7, 2.5); }
+    if (!strcmp(n, "look")) { OfxImageClipHandle cs; OfxPropertySetHandle is = 0; int b[4]; double t, g = -1; P->propGetDouble(in, kOfxPropTime, 0, &t); E->clipGetHandle(e, "Source", &cs, 0); float *d = img(cs, t, &is, b);
+      if (d) g = d[((size_t)(b[3] / 2) * b[2] + b[2] / 2) * 4 + 1]; if (is) E->clipReleaseImage(is); E->getParamSet(e, &s); A->paramGetHandle(s, "master", &h, 0); A->paramSetValue(h, g); }
     return kOfxStatOK; }
   if (!strcmp(act, kOfxImageEffectActionGetFramesNeeded)) { double t, r[2]; int b; P->propGetDouble(in, kOfxPropTime, 0, &t); E->getParamSet(e, &s); A->paramGetHandle(s, "blend", &h, 0); A->paramGetValueAtTime(h, t, &b); r[0] = t; r[1] = b ? t + 1 : t; P->propSetDoubleN(out, "OfxImageClipPropFrameRange_Source", 2, r); return kOfxStatOK; }
   if (!strcmp(act, kOfxImageEffectActionRender)) { double t, m; int mode, b, bb[4]; Job j; OfxImageClipHandle cs, co; OfxPropertySetHandle is = 0, io = 0, in2 = 0; unsigned n;

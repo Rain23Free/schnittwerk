@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 pub struct PrefsExt {
     /// name shown to others in a common project
     pub team_name: String,
+    /// where media lie on this computer (beginning of the path in the project, here)
+    pub places: Vec<crate::places::Place>,
     /// compute pictures without the graphics card
     pub gpu_off: bool,
     /// ask GitHub for a newer version at the start

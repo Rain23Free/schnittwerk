@@ -932,6 +932,8 @@ impl Sources for ViewerSources<'_> {
             Some(p) => {
                 let mut x = m.clone();
                 x.path = p.clone();
+                // already developed
+                x.ext.raw = None;
                 pm = x;
                 (&pm, m.id ^ (1 << 40))
             }

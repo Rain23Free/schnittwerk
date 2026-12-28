@@ -1351,7 +1351,7 @@ impl App {
                             ui.label("Weißabgleich");
                             let mut own = r2.kelvin > 0.0;
                             if ui.checkbox(&mut own, "selbst einstellen").on_hover_text("Sonst gilt die Einstellung der Kamera").changed() {
-                                r2.kelvin = if own { crate::dng::read(&m.path).map_or(5600.0, |d| (d.shot_kelvin() / 50.0).round() as f32 * 50.0) } else { 0.0 };
+                                r2.kelvin = if own { crate::media::shot_kelvin(&m.path).map_or(5600.0, |k| (k / 50.0).round() as f32 * 50.0) } else { 0.0 };
                             }
                             ui.end_row();
                             ui.label("Farbtemperatur");
@@ -1413,6 +1413,10 @@ impl App {
         }
         if let (Some(e), Some(m)) = (media_ext, media) {
             if let Some(x) = self.project.media_mut(m.id) {
+                // a working copy shows the old development
+                if x.ext.raw != e.raw {
+                    x.proxy = None;
+                }
                 x.ext = e;
             }
             self.frames.forget(m.id);

@@ -557,8 +557,11 @@ impl App {
                 self.label("Warteschlange");
             }
         });
-        if !self.frames.ffmpeg_ok {
-            ui.label(RichText::new("FFmpeg wurde nicht gefunden – zum Rendern FFmpeg installieren.").color(Color32::from_rgb(230, 120, 90)));
+        if !crate::ffmpeg_get::works() {
+            ui.label(RichText::new("Zum Ausgeben fehlt noch FFmpeg.").color(Color32::from_rgb(230, 120, 90)));
+            if ui.button("FFmpeg einrichten …").clicked() {
+                self.x.service.show_ffmpeg = true;
+            }
         }
         ui.separator();
         let jobs = self.project.jobs.clone();

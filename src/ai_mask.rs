@@ -488,19 +488,8 @@ pub fn person(i: &Img) -> Mask {
             o.v[y * o.w + x] = a.at((x as f32 + 0.5) / o.w as f32, (y as f32 + 0.5) / o.h as f32);
         }
     }
-    // small people: look again from close up
-    let (mut x0, mut y0, mut x1, mut y1) = (1f32, 1f32, 0f32, 0f32);
-    for (k, v) in a.v.iter().enumerate() {
-        if *v > 0.5 {
-            let (x, y) = ((k % a.w) as f32 / a.w as f32, (k / a.w) as f32 / a.h as f32);
-            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
-        }
-    }
-    let (bw, bh) = (x1 - x0, y1 - y0);
-    if bw > 0.03 && bh > 0.05 && bw * bh < 0.55 {
-        let (mx, my) = (bw * 0.2 + 0.02, bh * 0.15 + 0.02);
-        let (l, t) = ((x0 - mx).max(0.0), (y0 - my).max(0.0));
-        let b = [l, t, (x1 + mx).min(1.0) - l, (y1 + my).min(1.0) - t];
+    // someone beside the most striking person is easily overlooked in the whole picture: also look at overlapping parts
+    let part = |o: &mut Mask, b: [f32; 4], most: bool| {
         let c = ask(&s, b);
         for y in 0..o.h {
             for x in 0..o.w {
@@ -510,11 +499,31 @@ pub fn person(i: &Img) -> Mask {
                 }
                 // near the rim of the part (not of the picture) the first look counts
                 let far = |u: f32, lo: bool, hi: bool| (if lo { 1.0 } else { u * 12.0 }).min(if hi { 1.0 } else { (1.0 - u) * 12.0 }).clamp(0.0, 1.0);
-                let k = far(u, b[0] <= 0.0, b[0] + b[2] >= 1.0) * far(v, b[1] <= 0.0, b[1] + b[3] >= 1.0);
+                let k = far(u, b[0] <= 0.0, b[0] + b[2] >= 0.999) * far(v, b[1] <= 0.0, b[1] + b[3] >= 0.999);
                 let q = &mut o.v[y * o.w + x];
-                *q += (c.at(u, v) - *q) * k;
+                let d = (c.at(u, v) - *q) * k;
+                *q += if most { d.max(0.0) } else { d };
             }
         }
+    };
+    let side = i.h as f32 / i.w as f32;
+    if side < 0.8 {
+        (0..3).for_each(|k| part(&mut o, [(1.0 - side) * k as f32 / 2.0, 0.0, side, 1.0], true));
+    }
+    // small people: look again from close up
+    let (mut x0, mut y0, mut x1, mut y1) = (1f32, 1f32, 0f32, 0f32);
+    for (k, v) in o.v.iter().enumerate() {
+        if *v > 0.5 {
+            let (x, y) = ((k % o.w) as f32 / o.w as f32, (k / o.w) as f32 / o.h as f32);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    let (bw, bh) = (x1 - x0, y1 - y0);
+    if bw > 0.03 && bh > 0.05 && bw * bh < 0.55 {
+        let (mx, my) = (bw * 0.2 + 0.02, bh * 0.15 + 0.02);
+        let (l, t) = ((x0 - mx).max(0.0), (y0 - my).max(0.0));
+        let b = [l, t, (x1 + mx).min(1.0) - l, (y1 + my).min(1.0) - t];
+        part(&mut o, b, false);
     }
     let o = o.guided(&grey(&s), (i.w / 90).max(2), 2e-3);
     Mask { v: o.v.iter().map(|v| crate::imgops::smoothstep(0.15, 0.85, *v)).collect(), ..o }
@@ -992,6 +1001,41 @@ pub fn preview(p: &Project, cid: Id, pts: &[AiPoint]) -> Option<Mask> {
     Some(finish(&i, &s, &thing(&s, pts)))
 }
 
+/// Where the picture stands still the mask must not tremble or flash: the usual value of the
+/// neighbouring pictures counts, then the edge follows slowly. Movement and cuts stay as they are.
+fn calm(near: &VecDeque<(i64, Img, Mask)>, k: usize, old: &mut Option<(Img, Mask)>, put: &mut dyn FnMut(i64, &Mask) -> Result<(), String>) -> Result<(), String> {
+    let (i, im, m0) = &near[k];
+    let same = |a: &[f32; 4], b: &[f32; 4]| (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max) < 0.05;
+    let mut m = m0.clone();
+    let from = k.saturating_sub(3);
+    let around: Vec<_> = near.range(from..(k + 4).min(near.len())).filter(|n| n.1.px.len() == im.px.len()).collect();
+    for (p, v) in m.v.iter_mut().enumerate() {
+        let (mut l, mut n) = ([0f32; 7], 0);
+        for o in &around {
+            if same(&im.px[p], &o.1.px[p]) {
+                l[n] = o.2.v[p];
+                n += 1;
+            }
+        }
+        if n > 2 {
+            l[..n].sort_by(f32::total_cmp);
+            *v = if n % 2 == 1 { l[n / 2] } else { (l[n / 2 - 1] + l[n / 2]) * 0.5 };
+        }
+    }
+    // no speckles where only some of the points had calm neighbours
+    let d = m.zip(m0, |a, b| a - b).boxed(3);
+    m = m0.zip(&d, |a, d| (a + d).clamp(0.0, 1.0));
+    if let Some((q, o)) = old.as_ref().filter(|o| o.0.px.len() == im.px.len()) {
+        for (p, v) in m.v.iter_mut().enumerate() {
+            let d = (0..3).map(|c| (im.px[p][c] - q.px[p][c]).abs()).fold(0.0, f32::max);
+            *v += (o.v[p] - *v) * 0.6 * (1.0 - d / 0.06).max(0.0);
+        }
+    }
+    put(*i, &m)?;
+    *old = Some((im.clone(), m));
+    Ok(())
+}
+
 /// computes the mask for all pictures of a clip; returns the name of its file
 pub fn compute(p: &Project, cid: Id, a: &AiMask, set: &dyn Fn(f32, &str), cancelled: &dyn Fn() -> bool) -> Result<String, String> {
     let tl = p.timeline().ok_or("keine Timeline")?;
@@ -1033,6 +1077,7 @@ pub fn compute(p: &Project, cid: Id, a: &AiMask, set: &dyn Fn(f32, &str), cancel
             let threads = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(1, 6);
             let mut done = 0;
             let mut old: Option<(Img, Mask)> = None;
+            let mut near: VecDeque<(i64, Img, Mask)> = VecDeque::new();
             for part in list.chunks(threads * 2) {
                 if cancelled() {
                     return Err(String::new());
@@ -1057,19 +1102,21 @@ pub fn compute(p: &Project, cid: Id, a: &AiMask, set: &dyn Fn(f32, &str), cancel
                     hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
                 });
                 ms.sort_by_key(|m| m.0);
-                for ((i, mut m), im) in ms.into_iter().zip(pics) {
-                    // where the picture stands still the edge must not tremble
-                    if let Some((q, o)) = old.as_ref().filter(|o| o.0.px.len() == im.px.len()) {
-                        for (k, v) in m.v.iter_mut().enumerate() {
-                            let d = (0..3).map(|c| (im.px[k][c] - q.px[k][c]).abs()).fold(0.0, f32::max);
-                            *v += (o.v[k] - *v) * 0.6 * (1.0 - d / 0.06).max(0.0);
-                        }
+                for ((i, m), im) in ms.into_iter().zip(pics) {
+                    near.push_back((part[i].0, im, m));
+                    if near.len() > 7 {
+                        near.pop_front();
                     }
-                    out.put((part[i].0 - first) as usize, &m).map_err(io)?;
-                    old = Some((im, m));
+                    if near.len() > 3 {
+                        let k = near.len() - 4;
+                        calm(&near, k, &mut old, &mut |i, m| out.put((i - first) as usize, m).map_err(io))?;
+                    }
                 }
                 done += part.len();
                 tell(done);
+            }
+            for k in near.len().saturating_sub(3)..near.len() {
+                calm(&near, k, &mut old, &mut |i, m| out.put((i - first) as usize, m).map_err(io))?;
             }
             return Ok(());
         }

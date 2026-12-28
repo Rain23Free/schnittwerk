@@ -30,15 +30,18 @@ pub struct ProcJob {
     pub rx: std::sync::mpsc::Receiver<(Id, String)>,
 }
 
-fn run_pass(args: &[String], cwd: &Path, dur: f64, base: f64, weight: f64, pr: &Mutex<ToolProgress>, cancel: &AtomicBool) -> Result<(), String> {
+fn run_pass(inp: crate::media::Input, args: &[String], cwd: &Path, dur: f64, base: f64, weight: f64, pr: &Mutex<ToolProgress>, cancel: &AtomicBool) -> Result<(), String> {
     let mut child = crate::media::ffmpeg_cmd("ffmpeg")
+        .args(["-y", "-v", "error", "-nostdin"])
+        .args(&inp.args)
         .args(args)
         .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
+        .stdin(inp.stdin())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("FFmpeg nicht startbar: {e}"))?;
+    inp.send(&mut child);
     if let Some(out) = child.stdout.take() {
         use std::io::BufRead;
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
@@ -64,30 +67,25 @@ fn run_pass(args: &[String], cwd: &Path, dur: f64, base: f64, weight: f64, pr: &
     Ok(())
 }
 
-fn process_one(kind: ProcKind, src: &str, dst: &Path, dur: f64, strength: f32, base: f64, pr: &Mutex<ToolProgress>, cancel: &AtomicBool) -> Result<(), String> {
+fn process_one(kind: ProcKind, m: &MediaItem, dst: &Path, dur: f64, strength: f32, base: f64, pr: &Mutex<ToolProgress>, cancel: &AtomicBool) -> Result<(), String> {
     let dir = dst.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let name = dst.file_name().unwrap().to_string_lossy().to_string();
     let tmp = format!("{name}.part.{}", dst.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default());
     let s = |x: &str| x.to_string();
+    let film = || crate::media::Input::picture(m, usize::MAX / 4, 0.0, m.duration);
     match kind {
         ProcKind::Stabilize => {
             let trf = format!("{name}.trf");
             let shak = (3.0 + strength * 7.0).round() as i32;
             let smooth = (5.0 + strength * 40.0).round() as i32;
             pr.lock().unwrap().stage = "Bewegung wird analysiert".into();
-            let a1 = vec![s("-y"), s("-v"), s("error"), s("-nostdin"), s("-i"), s(src), s("-vf"), format!("vidstabdetect=shakiness={shak}:accuracy=12:result={trf}"), s("-f"), s("null"), s("-progress"), s("pipe:1"), s("-")];
-            run_pass(&a1, dir, dur, base, dur * 0.5, pr, cancel)?;
+            let a1 = vec![s("-vf"), format!("vidstabdetect=shakiness={shak}:accuracy=12:result={trf}"), s("-f"), s("null"), s("-progress"), s("pipe:1"), s("-")];
+            run_pass(film(), &a1, dir, dur, base, dur * 0.5, pr, cancel)?;
             pr.lock().unwrap().stage = "Bild wird stabilisiert".into();
             let a2 = vec![
-                s("-y"),
-                s("-v"),
-                s("error"),
-                s("-nostdin"),
-                s("-i"),
-                s(src),
                 s("-vf"),
-                format!("vidstabtransform=input={trf}:smoothing={smooth}:zoom=0:optzoom=1,unsharp=5:5:0.6:3:3:0.3"),
+                format!("vidstabtransform=input={trf}:smoothing={smooth}:zoom=0:optzoom=1,unsharp=5:5:0.6:3:3:0.3{}", film().tag),
                 s("-c:v"),
                 s("libx264"),
                 s("-preset"),
@@ -95,7 +93,8 @@ fn process_one(kind: ProcKind, src: &str, dst: &Path, dur: f64, strength: f32, b
                 s("-crf"),
                 s("15"),
                 s("-pix_fmt"),
-                s("yuv420p"),
+                // the wide log picture of a RAW recording needs finer steps
+                s(if m.ext.raw.is_some() { "yuv420p10le" } else { "yuv420p" }),
                 s("-c:a"),
                 s("aac"),
                 s("-b:a"),
@@ -104,15 +103,15 @@ fn process_one(kind: ProcKind, src: &str, dst: &Path, dur: f64, strength: f32, b
                 s("pipe:1"),
                 tmp.clone(),
             ];
-            let r = run_pass(&a2, dir, dur, base + dur * 0.5, dur * 0.5, pr, cancel);
+            let r = run_pass(film(), &a2, dir, dur, base + dur * 0.5, dur * 0.5, pr, cancel);
             let _ = std::fs::remove_file(dir.join(&trf));
             r?;
         }
         ProcKind::Denoise => {
             pr.lock().unwrap().stage = "Rauschen wird entfernt".into();
             let nr = (6.0 + strength * 24.0).round() as i32;
-            let a = vec![s("-y"), s("-v"), s("error"), s("-nostdin"), s("-i"), s(src), s("-vn"), s("-af"), format!("highpass=f=70,afftdn=nr={nr}:nf=-35:tn=1"), s("-ac"), s("2"), s("-ar"), s("48000"), s("-c:a"), s("pcm_s16le"), s("-progress"), s("pipe:1"), tmp.clone()];
-            run_pass(&a, dir, dur, base, dur, pr, cancel)?;
+            let a = vec![s("-vn"), s("-af"), format!("highpass=f=70,afftdn=nr={nr}:nf=-35:tn=1"), s("-ac"), s("2"), s("-ar"), s("48000"), s("-c:a"), s("pcm_s16le"), s("-progress"), s("pipe:1"), tmp.clone()];
+            run_pass(crate::media::Input::sound(m), &a, dir, dur, base, dur, pr, cancel)?;
         }
     }
     std::fs::rename(dir.join(&tmp), dst).map_err(|e| e.to_string())?;
@@ -165,7 +164,7 @@ impl App {
             return;
         }
         let dir = data_dir().join("Verarbeitet");
-        let items: Vec<(Id, String, PathBuf, f64)> = groups
+        let items: Vec<(Id, MediaItem, PathBuf, f64)> = groups
             .iter()
             .filter_map(|(mid, _)| self.project.media(*mid))
             .map(|m| {
@@ -175,7 +174,7 @@ impl App {
                     ProcKind::Denoise => ("entrauscht", "wav"),
                 };
                 let n = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) % 100000) as u32;
-                (m.id, m.path.clone(), dir.join(format!("{stem}_{suffix}_{n:05}.{ext}")), m.duration)
+                (m.id, m.clone(), dir.join(format!("{stem}_{suffix}_{n:05}.{ext}")), m.duration)
             })
             .collect();
         let total: f64 = items.iter().map(|i| i.3).sum();
@@ -186,9 +185,9 @@ impl App {
         std::thread::spawn(move || {
             let mut base = 0.0;
             let n = items.len();
-            for (k, (mid, src, dst, dur)) in items.into_iter().enumerate() {
-                pr.lock().unwrap().file = format!("{} ({}/{n})", Path::new(&src).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), k + 1);
-                match process_one(kind, &src, &dst, dur, strength, base, &pr, &cn) {
+            for (k, (mid, m, dst, dur)) in items.into_iter().enumerate() {
+                pr.lock().unwrap().file = format!("{} ({}/{n})", Path::new(&m.path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), k + 1);
+                match process_one(kind, &m, &dst, dur, strength, base, &pr, &cn) {
                     Ok(()) => {
                         let _ = tx.send((mid, dst.to_string_lossy().to_string()));
                     }
@@ -225,6 +224,14 @@ impl App {
                     if let Some(o) = &orig {
                         m.color = o.color;
                         m.comments = o.comments.clone();
+                        if kind == ProcKind::Stabilize {
+                            // same colours as the original; RAW was developed to the wide log picture
+                            m.ext.input_cs = match &o.ext.raw {
+                                Some(r) if r.log => 0,
+                                Some(_) => 9,
+                                None => o.ext.input_cs,
+                            };
+                        }
                     }
                     let nid = m.id;
                     self.project.media.push(m);
@@ -281,11 +288,12 @@ mod tests {
         let pr = Mutex::new(ToolProgress { total: 20000, ..Default::default() });
         let cancel = AtomicBool::new(false);
         let out = root.join("proc_test").join("cam1_stabil.mp4");
-        process_one(ProcKind::Stabilize, &src.to_string_lossy(), &out, 10.0, 0.5, 0.0, &pr, &cancel).unwrap();
+        let sm = crate::media::probe(&src.to_string_lossy()).unwrap();
+        process_one(ProcKind::Stabilize, &sm, &out, 10.0, 0.5, 0.0, &pr, &cancel).unwrap();
         let m = crate::media::probe(&out.to_string_lossy()).unwrap();
         assert!((m.duration - 10.0).abs() < 0.2);
         let out2 = root.join("proc_test").join("cam1_entrauscht.wav");
-        process_one(ProcKind::Denoise, &src.to_string_lossy(), &out2, 10.0, 0.5, 10.0, &pr, &cancel).unwrap();
+        process_one(ProcKind::Denoise, &sm, &out2, 10.0, 0.5, 10.0, &pr, &cancel).unwrap();
         let m2 = crate::media::probe(&out2.to_string_lossy()).unwrap();
         assert!(m2.has_audio && !m2.has_video);
     }

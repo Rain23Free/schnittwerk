@@ -168,16 +168,17 @@ pub fn start_clone(src: PathBuf, dests: Vec<PathBuf>, verify: bool) -> ToolJob {
     ToolJob { progress, cancel }
 }
 
-/// proxies: (media id, source path, target path, duration secs)
-pub fn start_proxies(items: Vec<(Id, String, String, f64)>, done_tx: std::sync::mpsc::Sender<(Id, String)>) -> ToolJob {
-    let total_ms: u64 = items.iter().map(|i| (i.3 * 1000.0) as u64).sum();
+/// proxies: (media id, source, target path)
+pub fn start_proxies(items: Vec<(Id, MediaItem, String)>, done_tx: std::sync::mpsc::Sender<(Id, String)>) -> ToolJob {
+    let total_ms: u64 = items.iter().map(|i| (i.1.duration * 1000.0) as u64).sum();
     let progress = Arc::new(Mutex::new(ToolProgress { stage: "Arbeitskopien".into(), total: total_ms.max(1), started: Some(std::time::Instant::now()), ..Default::default() }));
     let cancel = Arc::new(AtomicBool::new(false));
     let (pr, cn) = (progress.clone(), cancel.clone());
     std::thread::spawn(move || {
         let mut base = 0u64;
         let n = items.len();
-        for (k, (id, src, dst, dur)) in items.into_iter().enumerate() {
+        for (k, (id, m, dst)) in items.into_iter().enumerate() {
+            let (src, dur) = (m.path.clone(), m.duration);
             if cn.load(Ordering::Relaxed) {
                 break;
             }
@@ -186,9 +187,12 @@ pub fn start_proxies(items: Vec<(Id, String, String, f64)>, done_tx: std::sync::
                 let _ = std::fs::create_dir_all(parent);
             }
             let tmp = format!("{dst}.part.mp4");
+            let i = crate::media::Input::picture(&m, 540, 0.0, dur);
             let child = crate::media::ffmpeg_cmd("ffmpeg")
-                .args(["-y", "-v", "error", "-nostdin", "-i", &src, "-map", "0:v:0", "-vf", "scale=-2:540", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", "10", "-pix_fmt", "yuv420p", "-an", "-progress", "pipe:1", &tmp])
-                .stdin(std::process::Stdio::null())
+                .args(["-y", "-v", "error", "-nostdin"])
+                .args(&i.args)
+                .args(["-map", "0:v:0", "-vf", &format!("scale=-2:540{}", i.tag), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", "10", "-pix_fmt", "yuv420p", "-an", "-progress", "pipe:1", &tmp])
+                .stdin(i.stdin())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn();
@@ -201,6 +205,7 @@ pub fn start_proxies(items: Vec<(Id, String, String, f64)>, done_tx: std::sync::
                     return;
                 }
             };
+            i.send(&mut child);
             if let Some(out) = child.stdout.take() {
                 use std::io::BufRead;
                 for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
@@ -383,7 +388,7 @@ impl App {
             return;
         }
         let dir = data_dir().join("Proxies");
-        let items: Vec<(Id, String, String, f64)> = self
+        let items: Vec<(Id, MediaItem, String)> = self
             .project
             .media
             .iter()
@@ -393,7 +398,10 @@ impl App {
                 let stem = Path::new(&m.path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "clip".into());
                 let mut h = Fnv::new();
                 h.update(m.path.as_bytes());
-                (m.id, m.path.clone(), dir.join(format!("{stem}_{:08x}_proxy.mp4", h.0 as u32)).to_string_lossy().to_string(), m.duration)
+                if let Some(r) = &m.ext.raw {
+                    h.update(format!("{r:?}").as_bytes());
+                }
+                (m.id, m.clone(), dir.join(format!("{stem}_{:08x}_proxy.mp4", h.0 as u32)).to_string_lossy().to_string())
             })
             .collect();
         if items.is_empty() {
@@ -497,7 +505,7 @@ mod proxy_tests {
         }
         let dst = root.join("proxy_test").join("cam1_proxy.mp4");
         let (tx, rx) = std::sync::mpsc::channel();
-        let job = start_proxies(vec![(1, src.to_string_lossy().to_string(), dst.to_string_lossy().to_string(), 10.0)], tx);
+        let job = start_proxies(vec![(1, crate::media::probe(&src.to_string_lossy()).unwrap(), dst.to_string_lossy().to_string())], tx);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if job.progress.lock().unwrap().finished {

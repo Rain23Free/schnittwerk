@@ -109,14 +109,31 @@ impl App {
             }
             BgResult::Relinked(v) => {
                 let n = v.len();
+                let search = title.starts_with("Fehlende");
                 for (id, path) in v {
                     if let Some(m) = self.project.media.iter_mut().find(|m| m.id == id) {
+                        if let Some(p) = crate::places::learn(&m.path, &path).filter(|_| search) {
+                            crate::places::add(&mut self.prefs.x.places, p);
+                        }
+                        m.offline = false;
                         m.path = path;
                     }
                     self.frames.forget_image(id);
                 }
-                self.label("Medien verwalten");
-                self.notify(format!("{title}: {n} Datei(en) kopiert und neu verknüpft"));
+                self.label(if search { "Fehlende Medien suchen" } else { "Medien verwalten" });
+                if search {
+                    self.save_prefs();
+                    self.frames.forget_all();
+                    self.audio_cache.retry();
+                    let left = self.project.media.iter().filter(|m| !m.path.is_empty() && !std::path::Path::new(&m.path).exists()).count();
+                    self.notify(match (n, left) {
+                        (0, _) => "In diesem Ordner und seinen Unterordnern liegt keine der fehlenden Dateien".into(),
+                        (n, 0) => format!("{n} Datei(en) gefunden und neu verknüpft"),
+                        (n, l) => format!("{n} Datei(en) gefunden und neu verknüpft, {l} fehlen noch"),
+                    });
+                } else {
+                    self.notify(format!("{title}: {n} Datei(en) kopiert und neu verknüpft"));
+                }
             }
             BgResult::Cache(v) => {
                 let n = v.len();

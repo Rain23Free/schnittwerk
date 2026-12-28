@@ -16,5 +16,7 @@ Hier liegt nur eigener Quelltext. Die Bibliotheken lädt `cargo` beim Bauen; die
 | ICU-Bausteine (icu_*) | Unicode-3.0 |
 | Schriften aus epaint_default_fonts | OFL-1.1, Ubuntu-font-1.0 |
 
-FFmpeg wird nicht mitgeliefert. Es ist ein eigenes Programm mit eigener Lizenz (LGPL oder GPL, je nach Fassung).
+FFmpeg wird nicht mitgeliefert; auf Wunsch lädt das Programm die Fassung von Gyan Doshi (github.com/GyanD/codexffmpeg, GPL-3.0).
+Blackmagic RAW wird nicht mitgeliefert; gelesen wird mit der Bibliothek, die auf dem Rechner installiert ist.
+Zu FFmpeg: Es ist ein eigenes Programm mit eigener Lizenz (LGPL oder GPL, je nach Fassung).
 Windows-Schriften werden, falls vorhanden, vom eigenen Rechner geladen und nicht mitgeliefert.

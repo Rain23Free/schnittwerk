@@ -64,6 +64,17 @@ fn openfx_plugin_works_from_control_to_export() {
     };
     assert_eq!((v.0, &v.1["gain"]), (key, &serde_json::json!([0.25, 0.5, 0.75])));
     assert!(crate::ofx::params(key).unwrap().iter().any(|p| p.name == "half" && p.ty == "PushButton"));
+    // a button that looks at the picture sees the one from the viewer
+    crate::ofx::edit(&o, crate::ofx::Shot { key, time: 5, len: 30, fps: 25.0, scale: 1.0 }, (320.0, 180.0), serde_json::json!({}), "look");
+    let t = std::time::Instant::now();
+    let v = loop {
+        if let Some(e) = crate::ofx::take_edits().pop() {
+            break e;
+        }
+        assert!(t.elapsed().as_secs() < 30, "keine Antwort auf die Taste");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!((v.1["master"][0].as_f64().unwrap() - 100.0 / 255.0).abs() < 0.002, "{v:?}");
     // a crash of the plugin: the editor lives and says so
     let mode = crate::ofx::params(key).unwrap().iter().find(|p| p.name == "mode").and_then(|p| p.choices.iter().position(|c| c == "Absturz")).unwrap();
     p.timeline_mut().unwrap().video[0].clips[0].fx[0].ofx.as_mut().unwrap().vals.insert("mode".into(), serde_json::json!([mode]));
@@ -128,4 +139,158 @@ fn vst_effects_reach_the_exported_sound() {
         crate::vst::take_errors().iter().any(|e| e.contains("Lizenz"))
     });
     assert!(seen);
+}
+
+/// every installed plugin with a real picture (SW_PICTURE): does it start, does each control do something?
+/// Only for a computer on which nothing else uses these plugins at the same time.
+#[test]
+#[ignore]
+fn survey_of_installed_plugins() {
+    use serde_json::json;
+    let f = crate::media::load_image(&std::env::var("SW_PICTURE").expect("SW_PICTURE"), 1280).unwrap();
+    let img = crate::imgops::Img { w: f.w, h: f.h, px: f.rgba.chunks_exact(4).map(|p| [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0, 1.0]).collect() };
+    let only = std::env::var("SW_ONLY").unwrap_or_default();
+    crate::ofx::scan(true, &|_, t| println!("sucht: {t}"), &|| false).unwrap();
+    for p in crate::ofx::list().iter().filter(|p| p.label != "Probe" && (only.is_empty() || p.file.contains(&only))) {
+        println!("== {} · CUDA {} · CPU {} · Nachbarbilder {} {}", p.label, p.cuda, p.cpu, p.temporal, p.error);
+        if !p.error.is_empty() {
+            continue;
+        }
+        let mut o = crate::ofx::OfxFx { file: p.file.clone(), id: p.id.clone(), label: p.label.clone(), ..Default::default() };
+        let mut key = 1000;
+        let begin = std::time::Instant::now();
+        let mut run = |o: &crate::ofx::OfxFx| {
+            key += 1;
+            let t = std::time::Instant::now();
+            let s = crate::ofx::Shot { key, time: 5, len: 50, fps: 25.0, scale: 1.0 };
+            let r = crate::ofx::apply(o, &s, &img, &mut |_| crate::imgops::Img { w: img.w, h: img.h, px: img.px.clone() });
+            (r, t.elapsed().as_millis(), key)
+        };
+        let far = |a: &crate::imgops::Img, b: &crate::imgops::Img| a.px.iter().zip(&b.px).map(|(a, b)| (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0, f32::max)).fold(0.0, f32::max);
+        let (Some(a), ms, k) = run(&o) else {
+            println!("   FEHLER {:?}", crate::ofx::take_errors());
+            continue;
+        };
+        println!("   Grundstellung: Änderung {:.3} · {ms} ms", far(&a, &img));
+        if let (Some(b), ms, _) = run(&o) {
+            println!("   noch einmal: Unterschied {:.4} · {ms} ms", far(&a, &b));
+        }
+        let list = crate::ofx::params(k).unwrap();
+        let (mut good, mut still) = (vec![], vec![]);
+        for q in list.iter().filter(|q| !q.secret && q.enabled) {
+            if begin.elapsed().as_secs() > 25 {
+                println!("   (Zeit um)");
+                break;
+            }
+            let v = match (q.ty.as_str(), &q.value) {
+                ("Boolean", v) => json!([1 - v[0].as_i64().unwrap_or(0)]),
+                ("Choice", v) if q.choices.len() > 1 => json!([(v[0].as_i64().unwrap_or(0) + 1) % q.choices.len() as i64]),
+                ("Double" | "Integer", v) => {
+                    let (lo, hi, at) = (q.dmin.first().copied().unwrap_or(0.0), q.dmax.first().copied().unwrap_or(1.0), v[0].as_f64().unwrap_or(0.0));
+                    let n = if hi - at > at - lo { at + (hi - at) * 0.7 } else { at - (at - lo) * 0.7 };
+                    json!([if q.ty == "Integer" { n.round() } else { n }])
+                }
+                _ => continue,
+            };
+            o.vals = [(q.name.clone(), v)].into();
+            match run(&o).0 {
+                Some(b) if far(&a, &b) > 0.002 => good.push(q.label.clone()),
+                Some(_) => still.push(q.label.clone()),
+                None => println!("   FEHLER bei „{}“: {:?}", q.label, crate::ofx::take_errors()),
+            }
+        }
+        // measuring at the press of a button
+        o.vals.clear();
+        for q in list.iter().filter(|q| q.ty == "PushButton" && !q.secret && q.enabled) {
+            let l = q.label.to_lowercase();
+            if !(l.contains("mess") || l.contains("analys") || l.contains("automat") || l.contains("diese")) || begin.elapsed().as_secs() > 60 {
+                println!("   Taste (nicht gedrückt): {}", q.label);
+                continue;
+            }
+            // as in the program: the picture is on show when the button is pressed
+            let s = crate::ofx::Shot { key: 5000 + k, time: 5, len: 50, fps: 25.0, scale: 1.0 };
+            let t = std::time::Instant::now();
+            while !crate::ofx::apply_live(&o, &s, &img, false, &mut |_| crate::imgops::Img { w: img.w, h: img.h, px: img.px.clone() }).1 && t.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let k = s.key;
+            crate::ofx::edit(&o, crate::ofx::Shot { key: k, time: 5, len: 50, fps: 25.0, scale: 1.0 }, (img.w as f64, img.h as f64), json!({}), &q.name);
+            let t = std::time::Instant::now();
+            while crate::ofx::editing() && t.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let new = crate::ofx::take_edits().pop().map(|e| e.1).unwrap_or_default();
+            let x = crate::ofx::OfxFx { vals: new.clone(), ..o.clone() };
+            let d = run(&x).0.map(|b| far(&a, &b));
+            println!("   Taste „{}“: {} ms, stellt {} Werte, Bild {d:?} {:?} {:?}", q.label, t.elapsed().as_millis(), new.len(), new.iter().take(8).collect::<Vec<_>>(), (crate::ofx::take_errors(), crate::ofx::take_news()));
+        }
+        println!("   wirken: {}\n   ohne Wirkung bei sonst Grundstellung: {}", good.join(", "), still.join(", "));
+        crate::ofx::close_all();
+    }
+}
+#[test]
+#[ignore]
+fn example_picture() {
+    let p = crate::braw::tests::example().unwrap();
+    let mut m = crate::media::probe(&p).unwrap();
+    let mut pr = Project::new("x");
+    m.id = pr.id();
+    pr.media.push(m.clone());
+    let c = crate::edit_ops::new_clip(&mut pr, &m, 0, 2, 0.0);
+    pr.timeline_mut().unwrap().video[0].clips.push(c);
+    let b = crate::render::Renderer::new(&pr, 1920, 1080, Default::default()).render_bytes(pr.timeline().unwrap(), 1, &mut crate::render::ExportSources::new(1920, 1080), false);
+    image::save_buffer(std::env::var("SW_PICTURE").unwrap(), &b, 1920, 1080, image::ColorType::Rgba8).unwrap();
+}
+
+/// person masks on real films (SW_FILMS = folder): pictures to look at and how calm the edge is
+#[test]
+#[ignore]
+fn person_masks_on_films() {
+    let dir = std::path::PathBuf::from(std::env::var("SW_FILMS").expect("SW_FILMS"));
+    let mut l: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "mp4")).collect();
+    l.sort();
+    for f in l {
+        let mut m = crate::media::probe(&f.to_string_lossy()).unwrap();
+        let mut p = Project::new("x");
+        (p.settings.width, p.settings.height, p.settings.fps) = (m.width, m.height, m.fps);
+        m.id = p.id();
+        p.media.push(m.clone());
+        let n = (m.duration * m.fps) as i64 - 1;
+        let c = crate::edit_ops::new_clip(&mut p, &m, 0, n, 0.0);
+        let id = c.id;
+        p.timeline_mut().unwrap().video[0].clips.push(c);
+        let mut a = AiMask { enabled: true, of: m.id, ..Default::default() };
+        let t = std::time::Instant::now();
+        a.file = crate::ai_mask::compute(&p, id, &a, &|_, _| {}, &|| false).unwrap();
+        let ms = t.elapsed().as_millis() as i64 / n;
+        let look = |k: i64| crate::ai_mask::live(&a, m.id, k).0.unwrap();
+        let mut dec = crate::media::StreamDecoder::new(crate::media::DecodeSpec::new(&m, m.width as usize, m.height as usize));
+        let (mut wobble, mut moved, mut area) = (0.0, 0.0, 0.0);
+        let mut old: Option<(std::sync::Arc<MaskPic>, std::sync::Arc<crate::media::Frame>)> = None;
+        for k in 0..n {
+            let (q, i) = (look(k), dec.frame_at((k as f64 + 0.5) / m.fps).unwrap());
+            area += q.v.iter().sum::<f32>() / q.v.len() as f32 / n as f32;
+            if let Some((q0, i0)) = &old {
+                wobble += q.v.iter().zip(&q0.v).map(|(a, b)| (a - b).abs()).sum::<f32>() / q.v.len() as f32 / n as f32;
+                moved += i.rgba.iter().zip(&i0.rgba).step_by(41).map(|(a, b)| (*a as f32 - *b as f32).abs() / 255.0).sum::<f32>() / (i.rgba.len() / 41) as f32 / n as f32;
+            }
+            if k == 5 || k == n - 5 {
+                let mut o = i.rgba.clone();
+                for y in 0..i.h {
+                    for x in 0..i.w {
+                        let v = q.v[(y * q.h / i.h) * q.w + x * q.w / i.w];
+                        let z = &mut o[(y * i.w + x) * 4..][..3];
+                        // outside the mask: dark blue
+                        for (c, z) in z.iter_mut().enumerate() {
+                            *z = (*z as f32 * (0.25 + 0.75 * v) + if c == 2 { 70.0 * (1.0 - v) } else { 0.0 }).min(255.0) as u8;
+                        }
+                    }
+                }
+                image::save_buffer(dir.join(format!("{}_{}.png", f.file_stem().unwrap().to_string_lossy(), if k == 5 { "a" } else { "b" })), &o, i.w as u32, i.h as u32, image::ColorType::Rgba8).unwrap();
+            }
+            old = Some((q, i));
+        }
+        println!("{}: {ms} ms je Bild, Fläche {:.3}, Maske ändert sich je Bild um {:.5}, Bild um {:.5}", f.file_stem().unwrap().to_string_lossy(), area, wobble, moved);
+        let _ = std::fs::remove_file(crate::ai_mask::dir().join(&a.file));
+    }
 }

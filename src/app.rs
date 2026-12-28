@@ -458,8 +458,9 @@ impl App {
             photo: crate::page_photo::PhotoState::default(),
         };
         app.looping = app.prefs.loop_default;
-        if !app.frames.ffmpeg_ok {
-            app.notify("FFmpeg wurde nicht gefunden – Videodateien können nicht gelesen werden. Bilder, Titel und Generatoren funktionieren.");
+        if !crate::ffmpeg_get::works() {
+            app.notify("Zum Lesen und Ausgeben von Videos fehlt noch FFmpeg");
+            app.x.service.show_ffmpeg = true;
         }
         app
     }
@@ -653,8 +654,14 @@ impl App {
     }
     pub fn load_project(&mut self, path: PathBuf) {
         match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Project>(&s).map_err(|e| e.to_string())) {
-            Ok(p) => {
+            Ok(mut p) => {
                 self.team_leave();
+                // in a common project the paths of the others stay in the file, see team.rs
+                let mut f = crate::places::Finder::new(&self.prefs.x.places);
+                let found = if p.ext.collab { 0 } else { f.local(&mut p, Some(&path), None) };
+                f.learned.drain(..).for_each(|x| {
+                    crate::places::add(&mut self.prefs.x.places, x);
+                });
                 if self.dirty {
                     self.save_project();
                 }
@@ -665,7 +672,7 @@ impl App {
                 self.after_project_switch();
                 self.prefs.last_project = Some(path.to_string_lossy().to_string());
                 self.save_prefs();
-                self.notify(format!("Projekt „{}“ geöffnet", self.project.name));
+                self.notify(format!("Projekt „{}“ geöffnet{}", self.project.name, if found > 0 { format!(" – {found} verschobene Mediendatei(en) am neuen Ort gefunden") } else { String::new() }));
             }
             Err(e) => self.notify(format!("Projekt konnte nicht geöffnet werden: {e}")),
         }
@@ -717,6 +724,9 @@ impl App {
         if files.is_empty() {
             self.notify("Keine unterstützten Mediendateien gefunden");
             return;
+        }
+        if !crate::ffmpeg_get::works() {
+            self.x.service.show_ffmpeg = true;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.import_progress = (0, files.len());

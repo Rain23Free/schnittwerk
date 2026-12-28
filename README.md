@@ -1,7 +1,7 @@
 # Schnittwerk
 
 Eigenes Programm für Videoschnitt, Farbe, Effekte und Ton für Windows, geschrieben in Rust mit egui.
-Früher Stand (0.3.0), noch nicht für wichtige Projekte gedacht.
+Früher Stand (0.3.1), noch nicht für wichtige Projekte gedacht.
 
 ![Schnittwerk](docs/screenshot.png)
 
@@ -14,9 +14,11 @@ Früher Stand (0.3.0), noch nicht für wichtige Projekte gedacht.
 - KI-Masken: Personen oder angeklickte Gegenstände freistellen und verfolgen, alles auf dem eigenen Rechner
 - Fremde Effekte: OFX für das Bild, VST3 für den Ton. Sie laufen in einem eigenen Prozess; ein Absturz dort beendet das
   Schnittprogramm nicht
-- RAW-Entwicklung für DNG und CinemaDNG (nicht: BRAW, R3D)
+- RAW-Entwicklung für DNG und CinemaDNG; BRAW, wenn das kostenlose Blackmagic RAW (Player) oder DaVinci Resolve
+  installiert ist (nicht: R3D)
 - HDR: Timeline und Ausgabe in HDR10 (PQ) und HLG
-- Gemeinsam arbeiten: mehrere Personen am selben Projekt in einem gemeinsamen Ordner
+- Gemeinsam arbeiten: mehrere Personen am selben Projekt in einem gemeinsamen Ordner; die Medien dürfen auf jedem Rechner
+  woanders liegen
 - Bildberechnung auf der Grafikkarte (Vulkan), ohne passende Karte auf dem Prozessor
 - Mischpult mit EQ und Kompressor, dazu je Spur und Summe: Rauschtor, Zischlaute, Begrenzer, Absenken bei Sprache, Hall,
   Echo; Lautheit nach EBU R128
@@ -39,12 +41,13 @@ cargo build --release
 ```
 
 Ergebnis: `target\release\schnittwerk.exe`. Das Setup baut `bash tools/setup-bauen.sh`. Zum Lesen und Schreiben von Videodateien wird
-[FFmpeg](https://ffmpeg.org) gebraucht. Es wird nicht mitgeliefert und muss selbst installiert werden.
+[FFmpeg](https://ffmpeg.org) gebraucht. Es wird nicht mitgeliefert. Fehlt es, holen das Setup oder das Programm es auf
+Knopfdruck (rund 75 MB, von der GitHub-Seite des FFmpeg-Pakets, mit geprüfter Prüfsumme).
 
 ## Datenschutz
 
 - Kein Konto, keine Nutzungsmessung, ab Werk keine automatische Suche nach Aktualisierungen. Gefragt wird nur bei GitHub, und nur
-  nach einem Klick oder wenn „Beim Start nachsehen“ eingeschaltet ist.
+  nach einem Klick oder wenn „Beim Start nachsehen“ eingeschaltet ist; ebenso beim Einrichten von FFmpeg.
 - Fehlerberichte werden nie von selbst gesendet. Der Bericht ist vorher ganz zu sehen; Namen, Ordner und Adressen werden
   entfernt. Gesendet wird er vom Menschen selbst auf der GitHub-Seite des Programms.
 - Projekte und Einstellungen bleiben auf dem eigenen Rechner (`%APPDATA%`).

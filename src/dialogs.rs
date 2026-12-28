@@ -332,7 +332,11 @@ impl App {
                                 0 => {
                                     egui::Grid::new("pref0").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                                         ui.label("FFmpeg");
-                                        ui.label(if self.frames.ffmpeg_ok { "gefunden ✔" } else { "nicht gefunden ✖" });
+                                        if crate::ffmpeg_get::works() {
+                                            ui.label("gefunden ✔").on_hover_text(crate::ffmpeg_get::path("ffmpeg").display().to_string());
+                                        } else if ui.button("Fehlt – einrichten …").clicked() {
+                                            self.x.service.show_ffmpeg = true;
+                                        }
                                         ui.end_row();
                                         ui.label("Tonausgabe");
                                         ui.label(&self.engine.device_name);
@@ -905,7 +909,7 @@ impl App {
                     ui.label(RichText::new("◈ Schnittwerk").size(22.0).strong());
                     ui.label("Schnitt, Farbe, Effekte, Ton und Ausgabe in einem Programm.");
                     ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(TXT_DIM));
-                    ui.label(RichText::new(format!("FFmpeg: {}", if self.frames.ffmpeg_ok { "gefunden" } else { "nicht gefunden" })).color(TXT_DIM));
+                    ui.label(RichText::new(format!("FFmpeg: {}", if crate::ffmpeg_get::works() { "gefunden" } else { "nicht gefunden" })).color(TXT_DIM));
                     ui.label(RichText::new(format!("Tonausgabe: {}", self.engine.device_name)).color(TXT_DIM));
                     if ui.button("OK").clicked() {
                         keep = false;

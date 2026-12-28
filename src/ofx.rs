@@ -210,7 +210,7 @@ fn ask_bundle(p: &Path) -> Vec<PluginInfo> {
                 })
                 .collect();
             if l.is_empty() {
-                vec![bad(&name, "bietet sich nur bestimmten Programmen an")]
+                vec![bad(&name, "Diese Ausgabe des Plugins bietet sich nur bestimmten Programmen an und meldet sich hier nicht. Oft hat der Hersteller auch eine allgemeine OpenFX-Ausgabe, die überall läuft")]
             } else {
                 l
             }

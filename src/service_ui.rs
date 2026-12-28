@@ -11,6 +11,9 @@ const ORANGE: Color32 = Color32::from_rgb(240, 180, 90);
 pub struct Service {
     pub show_update: bool,
     pub show_report: bool,
+    pub show_ffmpeg: bool,
+    pub ffmpeg: crate::ffmpeg_get::Getter,
+    ffmpeg_told: bool,
     pub updater: Updater,
     asked_at_start: bool,
     /// what is known about the last run if it ended badly
@@ -68,7 +71,7 @@ impl App {
                 self.x.service.updater.ask(true);
             }
         }
-        if self.x.service.updater.busy() {
+        if self.x.service.updater.busy() || self.x.service.ffmpeg.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if crate::gpu::failed() && !self.x.service.gpu_said {
@@ -78,6 +81,7 @@ impl App {
         }
         self.ui_update(ctx);
         self.ui_report(ctx);
+        self.ui_ffmpeg(ctx);
         if self.x.service.crash_hint {
             let (mut look, mut away) = (false, false);
             egui::Window::new("Schnittwerk wurde zuletzt nicht normal beendet").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
@@ -98,6 +102,80 @@ impl App {
                 self.x.service.crash = None;
             }
         }
+    }
+
+    fn ui_ffmpeg(&mut self, ctx: &Context) {
+        use crate::ffmpeg_get::State;
+        let state = self.x.service.ffmpeg.get();
+        if state == State::Ready && !self.x.service.ffmpeg_told {
+            self.x.service.ffmpeg_told = true;
+            self.frames.forget_all();
+            self.audio_cache.retry();
+            self.tex_keys.clear();
+            self.notify("FFmpeg ist eingerichtet – Videos lassen sich jetzt lesen und ausgeben");
+        }
+        if !self.x.service.show_ffmpeg {
+            return;
+        }
+        let (mut open, mut start, mut stop, mut close, mut page) = (true, false, false, false, false);
+        egui::Window::new("FFmpeg einrichten").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.set_width(480.0);
+            match &state {
+                State::Idle | State::Failed(_) => {
+                    if let State::Failed(e) = &state {
+                        ui.label(RichText::new("Das hat nicht geklappt").size(16.0).color(Color32::from_rgb(240, 130, 130)));
+                        ui.label(e);
+                    } else {
+                        ui.label(RichText::new("Zum Lesen und Ausgeben von Videos fehlt noch FFmpeg.").size(16.0));
+                        ui.label("Bilder, Titel und Generatoren funktionieren schon.");
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(crate::ffmpeg_get::ABOUT).color(TXT_DIM));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        start = ui.add(pill(if state == State::Idle { "Laden und einrichten" } else { "Noch einmal" }, ACCENT)).clicked();
+                        page = ui.add(pill("Selbst installieren …", BTN)).on_hover_text("Öffnet https://ffmpeg.org/download.html. Danach Schnittwerk neu starten.").clicked();
+                        close = ui.add(pill("Später", BTN)).clicked();
+                    });
+                }
+                State::Work(t, share, since) => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label(t);
+                    });
+                    if let Some(k) = share {
+                        ui.add(egui::ProgressBar::new(*k).show_percentage());
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("läuft seit {} s – Sie können weiterarbeiten", since.elapsed().as_secs())).color(TXT_DIM));
+                        let asked = self.x.service.ffmpeg.stopping();
+                        stop = ui.add_enabled(!asked, pill(if asked { "Bricht ab …" } else { "Abbrechen" }, BTN)).clicked();
+                    });
+                }
+                State::Ready => {
+                    ui.colored_label(Color32::from_rgb(110, 210, 140), "✔ FFmpeg ist eingerichtet. Videos lassen sich jetzt lesen und ausgeben.");
+                    ui.add_space(6.0);
+                    close = ui.add(pill("Schließen", ACCENT)).clicked();
+                }
+            }
+        });
+        if start {
+            self.x.service.ffmpeg_told = false;
+            self.x.service.ffmpeg.start();
+        }
+        if stop {
+            self.x.service.ffmpeg.cancel();
+        }
+        if page {
+            crate::report::open_page("https://ffmpeg.org/download.html");
+        }
+        if !open || close {
+            self.x.service.show_ffmpeg = false;
+            if self.x.service.ffmpeg.busy() {
+                self.notify("FFmpeg wird im Hintergrund weiter eingerichtet");
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(if self.x.service.ffmpeg.busy() { 50 } else { 300 }));
     }
 
     fn ui_update(&mut self, ctx: &Context) {
